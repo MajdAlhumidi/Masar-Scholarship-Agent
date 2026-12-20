@@ -7,6 +7,18 @@ let history = [];
 let waiting = false;
 let requestVersion = 0;
 let lastStatus = {};
+let chatController = null;
+const MAX_QUESTION = 3500;
+const MAX_HISTORY = 8;
+const MAX_IMPORT_BYTES = 3 * 1024 * 1024;
+const MAX_IMPORT_CHARS = 3000000;
+const MAX_IMPORT_BODY = 6 * 1024 * 1024;
+const textBytes = (value) => new TextEncoder().encode(value).length;
+function tooManyCharacters(value, limit) {
+  let count = 0;
+  for (const _ of value) if (++count > limit) return true;
+  return false;
+}
 
 function node(tag, className, content) {
   const el = document.createElement(tag);
@@ -60,6 +72,8 @@ function showCapabilities(result) {
   const capabilities = [];
   if (typeof result.mcp_enabled === "boolean") capabilities.push(`MCP: ${result.mcp_enabled ? "مهيأ" : result.mcp_configured ? "مهيأ، المكتبة غير متاحة" : "معطّل"}`);
   if (typeof result.web_enabled === "boolean") capabilities.push(`بحث الويب: ${result.web_enabled ? "مهيأ" : "معطّل"}`);
+  $("open-import").disabled = result.import_enabled !== true;
+  if (result.import_enabled === false) capabilities.push("الاستيراد: غير مهيأ للمشرف");
   box.hidden = !capabilities.length;
   for (const capability of capabilities) box.append(node("div", "capability-row", capability));
   $("import-privacy").hidden = !(result.mode === "agent" || result.web_enabled || result.stats?.semantic?.provider === "openai");
@@ -85,10 +99,12 @@ async function status({preserveMode = false} = {}) {
     $("source-stats").textContent = "تعذر الاتصال بقاعدة المعرفة";
     $("semantic-status").hidden = true;
     $("service-status").hidden = true;
+    $("open-import").disabled = true;
   }
 }
 
 function selectCountry(next) {
+  if (waiting) return;
   country = Object.prototype.hasOwnProperty.call(countries, next) ? next : "";
   document.querySelectorAll(".country").forEach((button) => {
     const selected = button.dataset.country === country;
@@ -283,12 +299,25 @@ function autoSizeQuestion() {
   input.style.height = `${Math.min(130, input.scrollHeight)}px`;
 }
 
+function setChatBusy(busy) {
+  waiting = busy;
+  $("send").disabled = busy;
+  document.querySelectorAll(".country").forEach((button) => { button.disabled = busy; });
+}
+
 async function ask(question) {
   question = String(question || "").trim();
   if (!question || waiting) return;
-  waiting = true;
+  if ([...question].length > MAX_QUESTION) {
+    addMessage("assistant", "الحد الأقصى للسؤال هو 3500 حرف.", {error:true});
+    return;
+  }
+  setChatBusy(true);
   const version = ++requestVersion;
-  $("send").disabled = true;
+  const requestCountry = country;
+  const controller = new AbortController();
+  chatController = controller;
+  const timer = setTimeout(() => controller.abort(), 60000);
   $("question").value = "";
   autoSizeQuestion();
   $("welcome").hidden = true;
@@ -300,7 +329,7 @@ async function ask(question) {
   $("sources").className = "empty-state";
   $("source-count").textContent = "0";
   try {
-    const result = await request("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({question,country:country || null,history:history.slice(-12)})});
+    const result = await request("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"}, signal:controller.signal, body:JSON.stringify({question,country:requestCountry || null,history:history.slice(-MAX_HISTORY)})});
     if (version !== requestVersion) return;
     loading.remove();
     const answer = typeof result.answer === "string" ? result.answer : "لم يتم توليد إجابة.";
@@ -308,25 +337,29 @@ async function ask(question) {
     const sources = Array.isArray(result.sources) ? result.sources : [];
     addMessage("assistant", answer, {steps,sources});
     history.push({role:"user",content:question},{role:"assistant",content:answer});
-    history = history.slice(-24);
+    history = history.slice(-MAX_HISTORY);
     renderEvidence(steps,sources);
     if (result.mode) setMode(result.mode);
     if (lastStatus.stats?.semantic && lastStatus.stats.semantic.status !== "disabled") status({preserveMode:true});
   } catch (error) {
     if (version !== requestVersion) return;
     loading.remove();
-    addMessage("assistant", `تعذر إتمام البحث. ${error.message || "تحقق من الاتصال بالخادم ثم حاول مرة أخرى."}`, {error:true});
+    addMessage("assistant", error.name === "AbortError" ? "انتهت مهلة انتظار البحث. جرّب مرة أخرى." : `تعذر إتمام البحث. ${error.message || "تحقق من الاتصال بالخادم ثم حاول مرة أخرى."}`, {error:true});
     renderEvidence([],[]);
     $("question").value = question;
     autoSizeQuestion();
   } finally {
-    if (version === requestVersion) { waiting = false; $("send").disabled = false; $("question").focus(); }
+    clearTimeout(timer);
+    if (chatController === controller) chatController = null;
+    if (version === requestVersion) { setChatBusy(false); $("question").focus(); }
   }
 }
 
 function newChat() {
   requestVersion++;
-  waiting = false;
+  if (chatController) chatController.abort();
+  chatController = null;
+  setChatBusy(false);
   history = [];
   $("messages").replaceChildren();
   $("welcome").hidden = false;
@@ -366,22 +399,24 @@ $("import-kind").addEventListener("change", updateImportKind);
 $("open-import").addEventListener("click", () => {
   closePanels();
   $("import-country").value = country;
+  $("admin-token").value = "";
   $("import-feedback").textContent = "";
   updateImportKind();
   dialog.showModal();
 });
 $("close-import").addEventListener("click", () => dialog.close());
+dialog.addEventListener("close", () => { $("admin-token").value = ""; });
 function setFeedback(message, cls = "") { const box = $("import-feedback"); box.className = `feedback ${cls}`; box.textContent = message; }
 
 $("import-file").addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   if (!file) return;
-  if (file.size > 5 * 1024 * 1024) { setFeedback("الحد الأقصى للملف هو 5 ميغابايت.", "error"); event.target.value = ""; return; }
+  if (file.size > MAX_IMPORT_BYTES) { setFeedback("الحد الأقصى للملف هو 3 ميغابايت.", "error"); event.target.value = ""; return; }
   if (!/\.(txt|json)$/i.test(file.name)) { setFeedback("اختر ملف TXT أو JSON.", "error"); event.target.value = ""; return; }
   try {
     $("import-text").value = await file.text();
     $("import-format").value = file.name.toLowerCase().endsWith(".json") ? "telegram" : $("import-kind").value === "official" ? "text" : "whatsapp";
-    if (!$("import-title").value) $("import-title").value = file.name.slice(0,150);
+    if (!$("import-title").value) $("import-title").value = file.name.slice(0,200);
     setFeedback("تم تحميل الملف محلياً. راجع المحتوى ثم أكد الإذن قبل الإرسال.");
   } catch { setFeedback("تعذرت قراءة الملف.", "error"); }
 });
@@ -391,6 +426,7 @@ $("import-form").addEventListener("submit", async (event) => {
   if (!$("import-consent").checked) { setFeedback("يجب تأكيد الإذن باستخدام هذه البيانات.", "error"); return; }
   const text = $("import-text").value.trim();
   if (!text) { setFeedback("يجب إدخال محتوى المصدر.", "error"); return; }
+  if (textBytes(text) > MAX_IMPORT_BYTES || tooManyCharacters(text, MAX_IMPORT_CHARS)) { setFeedback("الحد الأقصى للنص هو 3 ميغابايت و3 ملايين حرف.", "error"); return; }
   const format = $("import-format").value;
   const kind = $("import-kind").value;
   if (kind === "official" && format !== "text") { setFeedback("تصدير المحادثات يصنف كتجربة طلاب، وليس مصدراً رسمياً.", "error"); return; }
@@ -398,16 +434,24 @@ $("import-form").addEventListener("submit", async (event) => {
   const sourceUrl = $("source-url").value.trim();
   if (sourceUrl && !safeLink(sourceUrl)) { setFeedback("أدخل رابط HTTP أو HTTPS صالحاً.", "error"); return; }
   const payload = {text,title:$("import-title").value.trim(),country:$("import-country").value || null,kind,format,consent:true,source_url:sourceUrl || null};
+  const body = JSON.stringify(payload);
+  if (textBytes(body) > MAX_IMPORT_BODY) { setFeedback("الطلب كبير جداً؛ قسّم المصدر إلى ملفات أصغر.", "error"); return; }
+  const adminField = $("admin-token");
+  const adminToken = adminField.value;
+  if (!/^[A-Za-z0-9_-]{32,256}$/.test(adminToken)) { setFeedback("أدخل رمز الإدارة الصحيح.", "error"); return; }
+  adminField.value = "";
   const button = $("import-submit");
   button.disabled = true;
   setFeedback("جاري استيراد المصدر...");
   try {
-    const result = await request("/api/import", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
-    setFeedback(`تمت إضافة ${Number(result.count || 0)} سجل معرفة بنجاح.`, "success");
+    const result = await request("/api/import", {method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${adminToken}`},redirect:"error",body});
+    setFeedback(result.count > 0 ? `تمت إضافة ${Number(result.count)} سجل معرفة بنجاح.` : "لا توجد سجلات جديدة قابلة للإضافة (قد تكون مكررة أو فارغة).", "success");
     if (result.stats) { lastStatus.stats = result.stats; showStats(result.stats); showCapabilities(lastStatus); } else status();
-    $("import-form").reset();
-    $("import-country").value = country;
-    updateImportKind();
+    if (result.count > 0) {
+      $("import-form").reset();
+      $("import-country").value = country;
+      updateImportKind();
+    }
   } catch (error) { setFeedback(error.message || "تعذر استيراد المصدر.", "error"); }
   finally { button.disabled = false; }
 });

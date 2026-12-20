@@ -1,7 +1,14 @@
 import os
+import json
+import threading
+import time
 import unittest
 from unittest.mock import patch
-from agent import ScholarshipAgent, country_from, safe_portal
+from agent import ScholarshipAgent, country_from, safe_portal, MAX_QUESTION
+
+
+def selected_quotes(rows):
+    return json.dumps({"claims": [{"citation": row["citation"], "quote": row["text"]} for row in rows]}, ensure_ascii=False)
 
 class FakeKnowledge:
     def __init__(self):
@@ -36,12 +43,13 @@ class Tests(unittest.TestCase):
         self.assertNotIn("وهمية", r["answer"])
     @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_valid_citations(self):
-        def model(question, country, history, lookup, web):
-            lookup(question, "official")
-            return "راجع المصدر [S1]"
+        def model(question, country, history, lookup, web, state):
+            return selected_quotes(lookup(question, "official"))
         with patch.object(ScholarshipAgent, "_run_langchain", side_effect=model):
             r=ScholarshipAgent(FakeKnowledge()).answer("منح إيطاليا")
         self.assertEqual(r["mode"], "agent")
+        self.assertIn("رسالة تجريبية", r["answer"])
+        self.assertIn("غير متحقق", r["answer"])
     def test_portals(self):
         self.assertTrue(safe_portal("https://studyinitaly.esteri.it/page", ["esteri.it"]))
         self.assertFalse(safe_portal("https://esteri.it.evil.example", ["esteri.it"]))
@@ -63,20 +71,25 @@ class ExtendedTests(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
         kb = FakeKnowledge()
         modules = {name: types.ModuleType(name) for name in
-                   ("langchain", "langchain.agents", "langchain_core", "langchain_core.tools", "langchain_openai")}
+                   ("langchain", "langchain.agents", "langchain.agents.middleware", "langchain_core", "langchain_core.tools", "langchain_openai")}
         modules["langchain_core.tools"].tool = lambda fn: fn
+        modules["langchain.agents.middleware"].wrap_model_call = lambda fn: fn
         def model(**kwargs):
             self.assertEqual(kwargs["max_retries"], 0)
+            self.assertEqual(kwargs["max_tokens"], 1600)
+            self.assertLessEqual(kwargs["timeout"], 12)
             return object()
         modules["langchain_openai"].ChatOpenAI = model
-        def create_agent(model, tools, system_prompt):
+        def create_agent(model, tools, system_prompt, middleware):
             self.assertEqual(len(tools), 3)
             self.assertIn("verification", system_prompt)
             class Loop:
                 def invoke(self, payload, config):
                     self_payload = payload["messages"]
                     assert self_payload[-1]["role"] == "user"
-                    assert config["recursion_limit"] == 18
+                    assert config["recursion_limit"] == 12
+                    middleware[0](None, lambda _: types.SimpleNamespace(result=[types.SimpleNamespace(
+                        usage_metadata={"input_tokens": 12, "output_tokens": 5})]))
                     # LangGraph runs independent tool calls concurrently.
                     with ThreadPoolExecutor(max_workers=8) as pool:
                         results = list(pool.map(lambda i: tools[i % 2](f"منحة {i}"), range(8)))
@@ -84,11 +97,15 @@ class ExtendedTests(unittest.TestCase):
                     parsed = [json.loads(result) for result in results]
                     errors = [r for r in parsed if isinstance(r, dict) and "error" in r]
                     assert len(errors) == 2, parsed
-                    return {"messages": [types.SimpleNamespace(content="راجع [S1] [S2]")]}
+                    rows = {r["citation"]: r for batch in parsed if isinstance(batch, list) for r in batch}
+                    return {"messages": [types.SimpleNamespace(content=selected_quotes(list(rows.values())))]}
             return Loop()
         modules["langchain.agents"].create_agent = create_agent
         with patch.dict(sys.modules, modules):
-            r = ScholarshipAgent(kb).answer("منح إيطاليا")
+            with self.assertLogs("agent", level="INFO") as logs:
+                r = ScholarshipAgent(kb).answer("منح إيطاليا")
+        self.assertIn("input_tokens=12 output_tokens=5", " ".join(logs.output))
+        self.assertNotIn("منح إيطاليا", " ".join(logs.output))
         self.assertEqual(r["mode"], "agent")
         self.assertEqual(len(kb.calls), 6)
         self.assertEqual({x["citation"] for x in r["sources"]}, {"S1", "S2"})
@@ -96,9 +113,10 @@ class ExtendedTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_unknown_additional_id_and_url_fail_closed(self):
-        def fake(question, country, history, lookup, web):
-            lookup(question, "official")
-            return "راجع [S1] و[S99, S2] https://example.invalid"
+        def fake(question, country, history, lookup, web, state):
+            row = lookup(question, "official")[0]
+            return json.dumps({"claims": [{"citation": row["citation"], "quote": row["text"]},
+                                           {"citation":"S99", "quote":"https://example.invalid"}]})
         with patch.object(ScholarshipAgent, "_run_langchain", side_effect=fake):
             r=ScholarshipAgent(FakeKnowledge()).answer("منح إيطاليا")
         self.assertEqual(r["mode"], "offline")
@@ -107,10 +125,9 @@ class ExtendedTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_only_cited_sources_returned(self):
-        def fake(question, country, history, lookup, web):
+        def fake(question, country, history, lookup, web, state):
             lookup(question, "official")
-            lookup(question, "community")
-            return "راجع [S2]"
+            return selected_quotes(lookup(question, "community"))
         with patch.object(ScholarshipAgent, "_run_langchain", side_effect=fake):
             r=ScholarshipAgent(FakeKnowledge()).answer("منح إيطاليا")
         self.assertEqual(r["mode"], "agent")
@@ -129,8 +146,10 @@ class ExtendedTests(unittest.TestCase):
     def test_mcp_returns_same_source_schema(self):
         kb=FakeKnowledge()
         kb.db_path="test-db.sqlite3"
-        def search(query, country, kind, limit, db_path):
+        def search(query, country, kind, limit, db_path, timeout):
             self.assertEqual(db_path, kb.db_path)
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 8)
             return [{"id":kind, "kind":kind, "country":country, "text":"نتيجة", "title":"مصدر"}]
         with patch("mcp_client.search_via_mcp", side_effect=search):
             r=ScholarshipAgent(kb).answer("منح إيطاليا")
@@ -139,7 +158,7 @@ class ExtendedTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"test", "USE_MCP":""})
     def test_web_does_not_forward_model_generated_query(self):
-        def fake(question, country, history, lookup, web):
+        def fake(question, country, history, lookup, web, state):
             web("private student chat content")
             web("second web search with private text")
             return "invalid citation [S99]"
@@ -155,6 +174,92 @@ class ExtendedTests(unittest.TestCase):
     def test_date_is_not_personally_identifying_phone(self):
         from agent import redact
         self.assertIn("2026-12-20", redact("تاريخ 2026-12-20"))
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    def test_known_citation_does_not_validate_invented_claim(self):
+        def fake(question, country, history, lookup, web, state):
+            row = lookup(question, "official")[0]
+            return json.dumps({"claims":[{"citation": row["citation"], "quote": "المنحة مضمونة لجميع الطلاب في 2027."}]})
+        with patch.object(ScholarshipAgent, "_run_langchain", side_effect=fake):
+            r = ScholarshipAgent(FakeKnowledge()).answer("منح إيطاليا")
+        self.assertEqual(r["mode"], "offline")
+        self.assertNotIn("مضمونة", r["answer"])
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    def test_quote_cannot_omit_negation_mid_sentence(self):
+        class KB(FakeKnowledge):
+            def search(self, *args, **kwargs):
+                rows = super().search(*args, **kwargs)
+                rows[0]["text"] = "المنحة لا تضمن القبول لكل الطلاب."
+                return rows
+        def fake(question, country, history, lookup, web, state):
+            row = lookup(question, "official")[0]
+            return json.dumps({"claims":[{"citation": row["citation"], "quote": "تضمن القبول لكل الطلاب."}]})
+        with patch.object(ScholarshipAgent, "_run_langchain", side_effect=fake):
+            r = ScholarshipAgent(KB()).answer("منح إيطاليا")
+        self.assertEqual(r["mode"], "offline")
+        self.assertIn("لا تضمن", r["answer"])
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
+    def test_explicit_new_country_and_comparison(self):
+        history = [{"role":"user", "content":"منح إيطاليا للماجستير"}]
+        kb = FakeKnowledge()
+        ScholarshipAgent(kb).answer("شو منح هنغاريا؟", country="italy", history=history)
+        self.assertEqual({c[1] for c in kb.calls}, {"hungary"})
+        self.assertNotIn("إيطاليا", kb.calls[0][0])
+        kb = FakeKnowledge()
+        result = ScholarshipAgent(kb).answer("قارن إيطاليا وهنغاريا", country="italy", history=history)
+        self.assertEqual({c[1] for c in kb.calls}, {"italy", "hungary"})
+        self.assertEqual({s["country"] for s in result["sources"]}, {"italy", "hungary"})
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    def test_long_question_suffix_reaches_model_and_search(self):
+        kb = FakeKnowledge()
+        tail = " important final question"
+        question = "x" * (MAX_QUESTION - len(tail)) + tail
+        def fake(q, country, history, lookup, web, state):
+            self.assertEqual(q, question)
+            lookup(q, "official")
+            return '{"claims":[]}'
+        with patch.object(ScholarshipAgent, "_run_langchain", side_effect=fake) as model:
+            ScholarshipAgent(kb).answer(question)
+        self.assertEqual(model.call_args.args[0], question)
+        self.assertTrue(all(c[0].endswith(tail) for c in kb.calls))
+        with self.assertRaises(ValueError):
+            ScholarshipAgent(kb).answer(question + "!")
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"test", "USE_MCP":""})
+    def test_live_excerpt_visible_despite_local_results(self):
+        class ManyRecords(FakeKnowledge):
+            def search(self, query, country=None, kind=None, limit=6):
+                return [dict(id=f"{kind}{i}", kind=kind, country=country, text=f"Local record {i}", title="Local") for i in range(5)]
+        live = {"id":"live", "kind":"official", "country":"italy", "title":"Recent excerpt", "text":"Current portal excerpt", "verification":"live_search_excerpt", "retrieved_at":"2026-12-20"}
+        with patch.object(ScholarshipAgent, "_search_web", return_value=[live]):
+            r = ScholarshipAgent(ManyRecords()).answer("منح إيطاليا")
+        self.assertEqual(r["sources"][0]["id"], "live")
+        self.assertIn("Current portal excerpt", r["answer"])
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
+    def test_request_deadline_returns_without_waiting_for_slow_provider(self):
+        release = threading.Event()
+        complete = threading.Event()
+        class SlowKB(FakeKnowledge):
+            def search(self, *args, **kwargs):
+                try:
+                    release.wait(1)
+                    return super().search(*args, **kwargs)
+                finally:
+                    complete.set()
+        try:
+            with patch("agent.MAX_REQUEST_SECONDS", 0.06):
+                started = time.monotonic()
+                r = ScholarshipAgent(SlowKB()).answer("منح إيطاليا")
+                self.assertLess(time.monotonic() - started, 0.5)
+            self.assertEqual(r["mode"], "offline")
+            self.assertIn("مهلة", r["answer"])
+        finally:
+            release.set()
+            complete.wait(2)
 
 
 if __name__=="__main__":

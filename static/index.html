@@ -29,7 +29,7 @@
       <div class="section-divider"></div>
       <section class="knowledge-nav" aria-label="قاعدة المعرفة">
         <div class="nav-heading">قاعدة المعرفة</div>
-        <button id="open-import" class="side-action"><span class="side-icon upload-icon" aria-hidden="true"></span> استيراد مصدر</button>
+        <button id="open-import" class="side-action" disabled title="استيراد المصادر متاح للمشرف فقط"><span class="side-icon upload-icon" aria-hidden="true"></span> استيراد مصدر (للمشرف)</button>
         <div class="knowledge-status">
           <div id="source-stats" class="stats" aria-live="polite"><span class="status-dot"></span> جاري التحقق من المصادر</div>
           <div id="semantic-status" class="capabilities" hidden aria-live="polite"></div>
@@ -80,7 +80,7 @@
       <div class="composer-wrapper">
         <form class="composer" id="chat-form">
           <label class="sr-only" for="question">اسأل عن منحة</label>
-          <textarea id="question" name="question" rows="1" maxlength="2000" placeholder="اسأل عن منحة، أوراق التقديم أو شروط الأهلية..." required></textarea>
+          <textarea id="question" name="question" rows="1" maxlength="3500" placeholder="اسأل عن منحة، أوراق التقديم أو شروط الأهلية..." required></textarea>
           <div class="composer-actions">
             <span class="compose-context"><span class="context-pin" aria-hidden="true"></span><span id="composer-country">جميع الدول</span></span>
             <button class="send" id="send" type="submit" aria-label="إرسال السؤال"><span>إرسال</span><span class="send-arrow" aria-hidden="true">↑</span></button>
@@ -109,16 +109,17 @@
 
   <div id="overlay" class="overlay" hidden></div>
   <dialog id="import-dialog" class="import-dialog" aria-labelledby="import-heading">
-    <form id="import-form">
+    <form id="import-form" method="post" autocomplete="off">
       <div class="dialog-heading"><div><h2 id="import-heading">استيراد مصدر معرفة</h2><p>أضف نصاً رسمياً أو تجربة موثقة لتصبح قابلة للبحث.</p></div><button id="close-import" type="button" class="icon-button" aria-label="إغلاق"><span class="close-icon" aria-hidden="true"></span></button></div>
-      <label for="import-title">اسم المصدر</label><input id="import-title" name="title" placeholder="مثال: تجربة طلاب منحة إيطاليا" maxlength="150" required>
+      <label for="admin-token">رمز الإدارة</label><input id="admin-token" type="password" minlength="32" maxlength="256" autocomplete="off" spellcheck="false" dir="ltr" placeholder="رمز المشرف" required>
+      <label for="import-title">اسم المصدر</label><input id="import-title" name="title" placeholder="مثال: تجربة طلاب منحة إيطاليا" maxlength="200" required>
       <div class="form-grid">
         <div><label for="import-country">البلد</label><select id="import-country" name="country"><option value="">عام / متعدد الدول</option><option value="italy">إيطاليا</option><option value="hungary">هنغاريا</option><option value="romania">رومانيا</option><option value="uk">بريطانيا</option></select></div>
         <div><label for="import-kind">نوع المصدر</label><select id="import-kind" name="kind"><option value="community">تجربة طلاب</option><option value="official">مصدر رسمي</option></select></div>
       </div>
       <label for="import-format">صيغة البيانات</label><select id="import-format" name="format"><option value="text">نص عادي</option><option value="whatsapp">WhatsApp TXT</option><option value="telegram">Telegram JSON</option></select>
       <label for="source-url">رابط المصدر <span class="optional">(اختياري)</span></label><input id="source-url" type="url" name="source_url" maxlength="1000" placeholder="https://..." dir="ltr">
-      <label for="import-file">اختر ملفاً أو الصق النص أدناه</label><input id="import-file" type="file" accept=".txt,.json,text/plain,application/json">
+      <label for="import-file">اختر ملفاً حتى 3 ميغابايت أو الصق النص أدناه</label><input id="import-file" type="file" accept=".txt,.json,text/plain,application/json">
       <label class="sr-only" for="import-text">محتوى المصدر</label><textarea id="import-text" name="text" rows="5" placeholder="محتوى المصدر..." required></textarea>
       <label class="consent"><input type="checkbox" id="import-consent" required><span>لدي إذن باستخدام هذه البيانات، وأؤكد إزالة أو حماية أي معلومات شخصية من المحتوى.</span></label>
       <p id="import-privacy" class="import-notice" hidden>عند تفعيل خدمات الذكاء الاصطناعي السحابية، قد تتم معالجة السؤال ومقتطفات المصادر المنقّحة عبر الخدمات الخارجية. لا تستورد بيانات شخصية أو سرية.</p>

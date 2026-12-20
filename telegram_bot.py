@@ -6,27 +6,35 @@ run one polling worker per bot token. The worker never prints tokens or chats.
 from __future__ import annotations
 
 import collections
+import concurrent.futures
+import contextlib
 import dataclasses
 import json
+import logging
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from agent import LABELS, OFFICIAL_DOMAINS, ScholarshipAgent, country_from, redact, safe_portal
+from agent import LABELS, MAX_QUESTION, OFFICIAL_DOMAINS, ScholarshipAgent, country_from, redact, safe_portal
 from config import load_env
 from knowledge import KnowledgeBase
 from public_sources import load_packaged_snapshots
 
 
-MAX_QUESTION = 3500
 MAX_CHATS = 512
 SESSION_TTL = 3600
 REQUESTS_PER_MINUTE = 10
+GLOBAL_REQUESTS_PER_MINUTE = 60
+MAX_WORKERS = 4
+MAX_BATCH = 20
+MAX_SEND_RETRY_DELAY = 10
 MAX_HISTORY = 8
+LOGGER = logging.getLogger(__name__)
 PUBLIC_DOMAINS = tuple(domain for domains in OFFICIAL_DOMAINS.values() for domain in domains)
 PUBLIC_VERIFICATIONS = {"official_snapshot", "unverified_portal", "live_search_excerpt"}
 HELP = (
@@ -64,7 +72,15 @@ class TelegramAPI:
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", token or ""):
             raise ValueError("Invalid TELEGRAM_BOT_TOKEN format")
         self._token = token
-        self._opener = opener or urllib.request.build_opener(_NoRedirect())
+        self._opener = opener
+        self._thread_local = threading.local()
+
+    def _get_opener(self):
+        if self._opener is not None:
+            return self._opener
+        if not hasattr(self._thread_local, "opener"):
+            self._thread_local.opener = urllib.request.build_opener(_NoRedirect())
+        return self._thread_local.opener
 
     @staticmethod
     def _error(data, fallback=None):
@@ -85,7 +101,7 @@ class TelegramAPI:
             headers={"Content-Type": "application/json"}, method="POST"
         )
         try:
-            with self._opener.open(request, timeout=timeout) as response:
+            with self._get_opener().open(request, timeout=timeout) as response:
                 reply = json.loads(response.read(2 * 1024 * 1024))
         except urllib.error.HTTPError as exc:
             try:
@@ -108,7 +124,7 @@ class TelegramAPI:
         return result
 
     def get_updates(self, offset):
-        result = self._call("getUpdates", {"offset": offset, "timeout": 30, "limit": 20, "allowed_updates": ["message"]}, timeout=45)
+        result = self._call("getUpdates", {"offset": offset, "timeout": 30, "limit": MAX_BATCH, "allowed_updates": ["message"]}, timeout=45)
         if not isinstance(result, list):
             raise TelegramError()
         return [item for item in result if isinstance(item, dict)]
@@ -196,60 +212,169 @@ class _Session:
 
 class TelegramBot:
     def __init__(self, api, agent, clock=time.monotonic, max_chats=MAX_CHATS, session_ttl=SESSION_TTL,
-                 max_requests=REQUESTS_PER_MINUTE):
+                 max_requests=REQUESTS_PER_MINUTE, max_workers=MAX_WORKERS,
+                 global_requests=GLOBAL_REQUESTS_PER_MINUTE, send_sleeper=time.sleep):
+        if min(max_chats, session_ttl, max_requests, max_workers, global_requests) <= 0:
+            raise ValueError("Telegram session, worker and request limits must be positive")
         self.api, self.agent, self.clock = api, agent, clock
         self.max_chats, self.session_ttl, self.max_requests = max_chats, session_ttl, max_requests
+        self.max_workers = min(max_workers, max_chats, MAX_BATCH)
+        self.global_requests = global_requests
+        self.send_sleeper = send_sleeper
         self.sessions = collections.OrderedDict()
+        self._condition = threading.Condition(threading.RLock())
+        self._active_chats = set()
+        self._global_times = collections.deque()
+        self._metrics = collections.Counter()
         self.last_update = -1
 
-    def _session(self, chat_id, now):
-        while self.sessions:
-            first, state = next(iter(self.sessions.items()))
-            if now - state.last_seen < self.session_ttl:
+    def _metric(self, name, amount=1):
+        with self._condition:
+            self._metrics[name] += amount
+
+    def metrics_snapshot(self):
+        """Process-local aggregates only. Never include chat identifiers or text."""
+        with self._condition:
+            return {**self._metrics, "active_chats": len(self._active_chats),
+                    "sessions": len(self.sessions), "workers": self.max_workers}
+
+    def _expire_locked(self, now):
+        for chat_id, state in list(self.sessions.items()):
+            if chat_id not in self._active_chats and now - state.last_seen >= self.session_ttl:
+                self.sessions.pop(chat_id)
+
+    def expire_sessions(self):
+        with self._condition:
+            self._expire_locked(self.clock())
+
+    @contextlib.contextmanager
+    def _session(self, chat_id):
+        """Pin a session for its chat's whole batch and never hold the lock over I/O."""
+        with self._condition:
+            while True:
+                self._expire_locked(self.clock())
+                if chat_id in self._active_chats:
+                    self._condition.wait()
+                    continue
+                if chat_id not in self.sessions and len(self.sessions) >= self.max_chats:
+                    evictable = next((key for key in self.sessions if key not in self._active_chats), None)
+                    if evictable is None:
+                        self._condition.wait()
+                        continue
+                    self.sessions.pop(evictable)
                 break
-            self.sessions.pop(first)
-        if chat_id not in self.sessions:
-            while len(self.sessions) >= self.max_chats:
-                self.sessions.popitem(last=False)
-            self.sessions[chat_id] = _Session(now)
-        state = self.sessions[chat_id]
-        state.last_seen = now
-        self.sessions.move_to_end(chat_id)
-        return state
+            if chat_id not in self.sessions:
+                self.sessions[chat_id] = _Session(self.clock())
+            state = self.sessions[chat_id]
+            state.last_seen = self.clock()
+            self.sessions.move_to_end(chat_id)
+            self._active_chats.add(chat_id)
+        try:
+            yield state
+        finally:
+            with self._condition:
+                state.last_seen = self.clock()
+                self.sessions.move_to_end(chat_id)
+                self._active_chats.discard(chat_id)
+                self._condition.notify_all()
+
+    def _reserve_global_request(self):
+        with self._condition:
+            now = self.clock()
+            while self._global_times and now - self._global_times[0] >= 60:
+                self._global_times.popleft()
+            if len(self._global_times) >= self.global_requests:
+                self._metrics["global_limited"] += 1
+                return False
+            self._global_times.append(now)
+            self._metrics["agent_requests"] += 1
+            return True
 
     def _send(self, chat_id, answer):
         for piece in split_reply(answer):
-            self.api.send_text(chat_id, piece)
+            try:
+                self.api.send_text(chat_id, piece)
+            except TelegramError as exc:
+                # 429 explicitly rejects delivery. Retry this chunk once, only
+                # when the bounded delay can be honored. Network and 5xx
+                # failures are ambiguous: a blind resend could duplicate it.
+                if exc.code != 429 or not 0 <= exc.retry_after <= MAX_SEND_RETRY_DELAY:
+                    raise
+                self._metric("delivery_retries")
+                self.send_sleeper(max(1, exc.retry_after))
+                self.api.send_text(chat_id, piece)
 
-    def handle_update(self, update):
+    def _claim_update(self, update):
         if not isinstance(update, dict):
-            return
+            return False
         update_id = update.get("update_id")
-        if type(update_id) is not int or update_id <= self.last_update:
-            return
-        # Acknowledging an attempted update prevents duplicate answers if a
-        # send timed out after Telegram accepted it. State is in-memory only.
-        self.last_update = update_id
+        with self._condition:
+            if type(update_id) is not int or update_id <= self.last_update:
+                return False
+            # Reserve in ascending update order, before concurrent dispatch.
+            # Duplicate suppression is process-local, not durable storage.
+            self.last_update = update_id
+            self._metrics["accepted_updates"] += 1
+            return True
+
+    @staticmethod
+    def _message(update):
         message = update.get("message")
         if not isinstance(message, dict):
-            return
+            return None
         chat = message.get("chat")
         if not isinstance(chat, dict) or chat.get("type") != "private" or type(chat.get("id")) is not int:
-            return
+            return None
         sender = message.get("from")
         if isinstance(sender, dict) and sender.get("is_bot"):
-            return
-        chat_id = chat["id"]
+            return None
         text = message.get("text")
         if not isinstance(text, str) or not text.strip():
             # Do not download, inspect or store Telegram media/attachments.
-            return
-        text = text.strip()
+            return None
+        return chat["id"], text.strip()
+
+    def handle_update(self, update):
+        """Handle one update synchronously; polling uses the bounded batch path."""
+        if self._claim_update(update):
+            message = self._message(update)
+            if message is not None:
+                chat_id, text = message
+                self._handle_chat_batch(chat_id, [text])
+            else:
+                self._metric("ignored_updates")
+
+    def _handle_chat_batch(self, chat_id, messages):
+        # One worker per chat and one pinned session preserve FIFO and history
+        # even if another chat is making a long-running model request.
+        with self._session(chat_id) as state:
+            for text in messages:
+                try:
+                    self._handle_message(chat_id, state, text)
+                except TelegramError as exc:
+                    self._metric("delivery_failed")
+                    LOGGER.warning("telegram_delivery_failed code=%s", exc.code or "network")
+                except Exception as exc:
+                    self._metric("update_errors")
+                    LOGGER.warning("telegram_update_failed error_type=%s", type(exc).__name__)
+                finally:
+                    self._metric("attempted_updates")
+
+    def _handle_message(self, chat_id, state, text):
         now = self.clock()
-        state = self._session(chat_id, now)
+        command, _, argument = text.partition(" ") if text.startswith("/") else ("", "", "")
+        command = command.split("@", 1)[0].casefold()
+        # Privacy commands must clear history even if the student is rate-limited.
+        # Reset deliberately does not reset timestamps or bypass model budgets.
+        if command == "/reset" and len(text) <= MAX_QUESTION:
+            state.history.clear()
+            state.country = None
+            self._send(chat_id, "تم مسح سياق محادثتك واختيار البلد. يمكنك إرسال سؤال جديد.")
+            return
         while state.times and now - state.times[0] >= 60:
             state.times.popleft()
         if len(state.times) >= self.max_requests:
+            self._metric("chat_limited")
             if now - state.warned_at >= 30:
                 state.warned_at = now
                 self._send(chat_id, "أرسلت رسائل كثيرة خلال دقيقة. انتظر قليلاً ثم أعد المحاولة.")
@@ -260,15 +385,9 @@ class TelegramBot:
             self._send(chat_id, f"السؤال طويل جداً؛ الحد الأقصى {MAX_QUESTION} حرفاً. اختصره من فضلك.")
             return
         if text.startswith("/"):
-            command, _, argument = text.partition(" ")
-            command = command.split("@", 1)[0].casefold()
             argument = argument.strip()
             if command in {"/start", "/help"}:
                 self._send(chat_id, HELP)
-            elif command == "/reset":
-                state.history.clear()
-                state.country = None
-                self._send(chat_id, "تم مسح سياق محادثتك واختيار البلد. يمكنك إرسال سؤال جديد.")
             elif command == "/country":
                 if argument.casefold() in {"all", "الكل", "كل"}:
                     state.country = None
@@ -284,54 +403,107 @@ class TelegramBot:
                 self._send(chat_id, "أمر غير معروف؛ اكتب سؤالك أو استخدم /help.")
             return
 
+        if not self._reserve_global_request():
+            self._send(chat_id, "الخدمة مشغولة حالياً. حاول إرسال سؤالك بعد قليل.")
+            return
         question = redact(text, MAX_QUESTION)
+        started = time.perf_counter()
         try:
             result = self.agent.answer(question, country=state.country, history=list(state.history))
             if not isinstance(result, dict):
                 raise ValueError("Invalid agent result")
             reply = format_reply(result)
-        except Exception:
+        except Exception as exc:
+            self._metric("agent_errors")
+            LOGGER.warning("telegram_agent_failed error_type=%s", type(exc).__name__)
             self._send(chat_id, "تعذّر إعداد الإجابة حالياً. حاول مرة أخرى بعد قليل.")
             return
+        finally:
+            self._metric("answer_ms_total", round(1000 * (time.perf_counter() - started)))
         self._send(chat_id, reply)
         state.history.extend(({"role": "user", "content": redact(question, 1200)},
                               {"role": "assistant", "content": redact(reply, 1200)}))
         state.history = state.history[-MAX_HISTORY:]
 
+    def _process_batch(self, pool, updates, offset):
+        """Admit at most MAX_BATCH updates; one ordered lane per private chat."""
+        ordered = sorted((u for u in updates if isinstance(u, dict) and
+                          type(u.get("update_id")) is int and u["update_id"] >= offset),
+                         key=lambda u: u["update_id"])[:MAX_BATCH]
+        groups = {}
+        next_offset = offset
+        for update in ordered:
+            next_offset = max(next_offset, update["update_id"] + 1)
+            if not self._claim_update(update):
+                continue
+            message = self._message(update)
+            if message is not None:
+                chat_id, text = message
+                groups.setdefault(chat_id, []).append(text)
+            else:
+                self._metric("ignored_updates")
+        # The number of submitted tasks and their total updates is capped at
+        # MAX_BATCH. Each task owns all updates for one chat in this batch.
+        futures = [pool.submit(self._handle_chat_batch, chat_id, messages)
+                   for chat_id, messages in groups.items()]
+        with self._condition:
+            self._metrics["batch_high_water"] = max(self._metrics["batch_high_water"], len(ordered))
+        for future in futures:
+            future.result()
+        if ordered:
+            self._metric("batches")
+            metrics = self.metrics_snapshot()
+            LOGGER.info("telegram_batch updates=%d chats=%d agent_requests=%d delivery_failed=%d",
+                        len(ordered), len(groups), metrics.get("agent_requests", 0),
+                        metrics.get("delivery_failed", 0))
+        return next_offset
+
     def poll(self, sleeper=time.sleep):
+        """Acknowledge only after bounded batch attempts finish.
+
+        A slow response may delay the next fetch, but not the other active
+        chats in this batch. No persistent inbox/outbox is maintained: a crash
+        before offset acknowledgement may replay a reply, and delivery failures
+        are reported as best-effort. Network-ambiguous sends are never retried.
+        """
         delay = 1
         offset = 0
-        while True:
-            try:
-                updates = self.api.get_updates(offset)
-            except TelegramError as exc:
-                if exc.code in {401, 403, 409}:
-                    # Invalid token or another active poller/webhook. Do not
-                    # alter existing webhook configuration automatically.
-                    print(f"Polling stopped: Telegram reported code {exc.code}. Check token or duplicate workers.", flush=True)
-                    return 1
-                print("Telegram connection unavailable; retrying.", flush=True)
-                sleeper(max(delay, exc.retry_after))
-                delay = min(delay * 2, 30)
-                continue
-            delay = 1
-            updates = [u for u in updates if type(u.get("update_id")) is int]
-            for update in sorted(updates, key=lambda u: u["update_id"]):
-                update_id = update["update_id"]
-                if update_id < offset:
-                    continue
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers,
+                                                   thread_name_prefix="telegram-chat") as pool:
+            while True:
+                self.expire_sessions()
                 try:
-                    self.handle_update(update)
+                    updates = self.api.get_updates(offset)
                 except TelegramError as exc:
-                    # A blocked bot or failed reply affects this chat only.
-                    # No chat IDs, message bodies or URL are printed.
-                    print(f"Telegram reply not delivered (code {exc.code or 'network'}).", flush=True)
-                    if exc.retry_after:
-                        sleeper(exc.retry_after)
-                offset = max(offset, update_id + 1)
+                    if exc.code in {401, 403, 409}:
+                        # Invalid token or another active poller/webhook. Do not
+                        # alter existing webhook configuration automatically.
+                        LOGGER.warning("telegram_poll_stopped code=%s check_token_or_duplicate_workers", exc.code)
+                        return 1
+                    self._metric("poll_errors")
+                    LOGGER.warning("telegram_poll_failed code=%s retrying", exc.code or "network")
+                    sleeper(max(delay, exc.retry_after))
+                    delay = min(delay * 2, 30)
+                    continue
+                delay = 1
+                offset = self._process_batch(pool, updates, offset)
+
+
+def _env_limit(name, default, maximum):
+    try:
+        value = int(os.environ.get(name, str(default)))
+        if not 1 <= value <= maximum:
+            raise ValueError
+        return value
+    except ValueError:
+        LOGGER.warning("telegram_invalid_config setting=%s using_default=%d", name, default)
+        return default
 
 
 def main():
+    # Opt in to our aggregate telemetry, not verbose third-party HTTP logs.
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s %(message)s")
+    LOGGER.setLevel(logging.INFO)
     load_env()
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
@@ -345,7 +517,10 @@ def main():
         return 1
     kb = KnowledgeBase()
     load_packaged_snapshots(kb)
-    bot = TelegramBot(api, ScholarshipAgent(kb))
+    bot = TelegramBot(api, ScholarshipAgent(kb),
+                      max_workers=_env_limit("TELEGRAM_WORKERS", MAX_WORKERS, 16),
+                      global_requests=_env_limit("TELEGRAM_GLOBAL_REQUESTS_PER_MINUTE",
+                                                 GLOBAL_REQUESTS_PER_MINUTE, 600))
     username = me.get("username", "")
     label = f" (@{username})" if isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", username) else ""
     print(f"Scholarship Telegram bot connected{label}. Press Ctrl+C to stop.", flush=True)

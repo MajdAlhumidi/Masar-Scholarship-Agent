@@ -1,9 +1,10 @@
 import unittest
 import tempfile
 import os
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
-from knowledge import KnowledgeBase, canonical_country, normalize, redact
+from knowledge import KnowledgeBase, canonical_country, normalize, redact, _token_sequence
 
 class KnowledgeTests(unittest.TestCase):
     def setUp(self):
@@ -41,6 +42,78 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual("2025-03-04",row["date"])
         self.assertNotIn("Private User",row["text"])
         self.assertNotIn("Ignore",row["text"])
+
+    def test_telegram_explicit_reply_across_dates_isolated(self):
+        payload = {"messages": [
+            {"id": 451, "date": "2025-03-04T10:15:00", "from": "Root Sender", "text": "Does the permit require fingerprints?"},
+            {"id": 452, "date": "2025-03-04T10:16:00", "text": "Unrelated bicycle lesson."},
+            {"id": 453, "reply_to_message_id": 451, "date": "2025-03-05T12:00:00", "from": "Reply Sender", "text": "Bring your receipt to the appointment."},
+        ]}
+        self.assertEqual(2, self.kb.import_telegram(payload, "Group", "italy", True))
+        self.assertEqual(0, self.kb.import_telegram(payload, "Group", "italy", True))
+        rows = self.kb.search("fingerprints", "italy", "community")
+        self.assertEqual(1, len(rows))
+        self.assertEqual("2025-03-05", rows[0]["date"])
+        self.assertIn("Bring your receipt", rows[0]["text"])
+        self.assertNotIn("bicycle", rows[0]["text"])
+        self.assertNotIn("Root Sender", rows[0]["text"])
+        self.assertNotIn("Reply Sender", rows[0]["text"])
+        self.assertNotIn("451", rows[0]["text"])
+
+    def test_telegram_long_parent_and_reply_keep_bounded_context(self):
+        parent = "original question " + "A" * 1000 + " final parent context"
+        reply = "response " + "B" * 1800 + " final response"
+        payload = {"messages": [
+            {"id": 1, "text": parent},
+            {"id": 2, "reply_to_message_id": 1, "text": reply},
+        ]}
+        self.kb.import_telegram(payload, "Group", "italy", True)
+        with self.kb._connect() as conn:
+            chunks = [row[0] for row in conn.execute("SELECT text FROM sources WHERE kind='community' ORDER BY rowid")]
+        self.assertTrue(all(len(chunk) <= 950 for chunk in chunks))
+        response_chunks = [chunk for chunk in chunks if "الرد:\n" in chunk]
+        self.assertTrue(all("original question" in chunk and "final parent context" in chunk for chunk in response_chunks))
+        self.assertEqual(reply, "".join(chunk.split("الرد:\n", 1)[1].split("\n", 1)[1] for chunk in response_chunks))
+
+    def test_country_alias_does_not_match_unrelated_topic(self):
+        self.kb.import_text("Bicycle training lesson", "Italy cycling", "italy", "community", True)
+        self.assertEqual([], self.kb.search("Italy astrophysics insurance", "italy", "community"))
+        self.assertTrue(self.kb.search("Italy", "italy", "official"))
+
+    def test_migrate_legacy_database_and_reopen(self):
+        legacy = Path(self.tmp.name) / "legacy.sqlite3"
+        conn = sqlite3.connect(legacy)
+        try:
+            with conn:
+                conn.execute("""CREATE TABLE sources (id TEXT PRIMARY KEY,title TEXT NOT NULL,country TEXT NOT NULL,
+                    kind TEXT NOT NULL,text TEXT NOT NULL,url TEXT,date TEXT,verification TEXT NOT NULL,imported_at TEXT NOT NULL)""")
+                conn.execute("INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?)", (
+                    "legacy", "Existing import", "italy", "community", "ترجمة الوثائق المطلوبة", None,
+                    "2025-01-01", "community_report", "2025-01-02"))
+        finally:
+            conn.close()
+        migrated = KnowledgeBase(legacy)
+        self.assertEqual(["legacy"], [row["id"] for row in migrated.search("translation", "italy", "community")])
+        reopened = KnowledgeBase(legacy)
+        self.assertEqual(["legacy"], [row["id"] for row in reopened.search("translation", "italy", "community")])
+        self.assertEqual(1, reopened.stats()["community"])
+        with reopened._connect() as conn:
+            self.assertEqual(reopened.stats()["total"], conn.execute("SELECT COUNT(*) FROM source_terms_v1").fetchone()[0])
+
+    def test_lexical_search_does_not_tokenize_document_rows(self):
+        with self.kb._connect() as conn:
+            for i in range(200):
+                self.kb._insert(conn, f"Synthetic {i}", "italy", "community", "Scholarship document requirements", None, None, "community_report")
+        with patch("knowledge._token_sequence", wraps=_token_sequence) as tokenizer:
+            found = self.kb.search("وثائق", "italy", "community", limit=6)
+            self.assertEqual(6, len(found))
+            self.assertEqual(1, tokenizer.call_count)
+
+    def test_public_snapshots_newer_first_at_equal_relevance(self):
+        args = ("sameunique information", "Reviewed source", "italy", "https://example.com/info")
+        self.kb.import_public_snapshot(*args, "2025-01-01")
+        self.kb.import_public_snapshot(*args, "2026-01-01")
+        self.assertEqual(["2026-01-01", "2025-01-01"], [row["date"] for row in self.kb.search("sameunique", "italy", "official")])
 
     def test_official(self):
         with self.assertRaises(ValueError):
@@ -160,6 +233,27 @@ class SemanticKnowledgeTests(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all(row["retrieval"] == "lexical" and row["semantic_score"] is None for row in rows))
         self.assertEqual("unavailable", kb.stats()["semantic"]["status"])
+
+    def test_legacy_embedding_setting_is_capped(self):
+        with patch.dict(os.environ, {"SCHOLARSHIP_EMBEDDINGS_MAX_NEW": "512"}):
+            embedder = FakeEmbedder()
+            kb = KnowledgeBase(self.db, embedder=embedder)
+            with kb._connect() as conn:
+                for i in range(60):
+                    kb._insert(conn, f"Synthetic {i}", "italy", "community", "Residence permit", None, None, "community_report")
+            kb.search("biometric", "italy", "community")
+            self.assertLessEqual(sum(len(texts) for texts in embedder.calls[1:]), 32)
+            self.assertEqual(32, kb.stats()["semantic"]["max_new_per_search"])
+
+    def test_busy_embedder_does_not_block_lexical_search(self):
+        embedder = FakeEmbedder()
+        kb = KnowledgeBase(self.db, embedder=embedder)
+        self._populate(kb)
+        with kb._embedding_lock:
+            rows = kb.search("fingerprints", "italy", "community")
+        self.assertTrue(rows)
+        self.assertTrue(all(row["retrieval"] == "lexical" for row in rows))
+        self.assertFalse(embedder.calls)
 
     def test_external_off_by_default_and_never_embeds_imports(self):
         class External(FakeEmbedder):

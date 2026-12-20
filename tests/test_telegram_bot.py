@@ -1,6 +1,8 @@
 """Telegram adapter tests with a fake transport; no Telegram requests or secrets."""
 import io
 import json
+import concurrent.futures
+import threading
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -126,7 +128,130 @@ class BotTests(unittest.TestCase):
             self.assertEqual(self.bot.poll(sleeper=delays.append), 1)
         self.assertEqual(calls, [0, 0, 3])
         self.assertEqual(delays, [3])
-        self.assertEqual([msg[0] for msg in self.api.messages], [9, 8])
+        self.assertCountEqual([msg[0] for msg in self.api.messages], [9, 8])
+
+    def test_independent_chats_concurrent_and_same_chat_fifo(self):
+        entered = threading.Event()
+        other_finished = threading.Event()
+        observed = {}
+        calls_lock = threading.Lock()
+
+        class BlockingAgent(FakeAgent):
+            def answer(self, question, country=None, history=None):
+                if question == "first":
+                    entered.set()
+                    observed["first_saw_other"] = other_finished.wait(2)
+                elif question == "other":
+                    observed["other_saw_first"] = entered.wait(2)
+                    other_finished.set()
+                with calls_lock:
+                    return super().answer(question, country, history)
+
+        agent = BlockingAgent()
+        bot = TelegramBot(self.api, agent, max_chats=2, max_workers=2)
+        updates = [update(3, 1, "follow"), update(1, 1, "first"), update(2, 2, "other")]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            offset = bot._process_batch(pool, updates, 0)
+        self.assertEqual(offset, 4)
+        self.assertTrue(observed["first_saw_other"])
+        self.assertTrue(observed["other_saw_first"])
+        follow = next(call for call in agent.calls if call[0] == "follow")
+        self.assertEqual(follow[2][0]["content"], "first")
+        self.assertNotIn("other", str(follow[2]))
+        self.assertEqual(bot.metrics_snapshot()["attempted_updates"], 3)
+        self.assertLessEqual(len(bot.sessions), 2)
+
+    def test_batch_and_worker_limits(self):
+        bot = TelegramBot(self.api, self.agent, max_workers=3, global_requests=100)
+        updates = [update(i, i, "question") for i in range(1, 26)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            offset = bot._process_batch(pool, updates, 0)
+            self.assertEqual(offset, 21)
+            self.assertEqual(len(self.agent.calls), 20)
+            offset = bot._process_batch(pool, updates, offset)
+        self.assertEqual(offset, 26)
+        self.assertEqual(len(self.agent.calls), 25)
+        self.assertEqual(bot.metrics_snapshot()["batch_high_water"], 20)
+        self.assertEqual(bot.metrics_snapshot()["workers"], 3)
+
+    def test_reset_clears_session_at_rate_limit_without_resetting_quota(self):
+        self.bot.handle_update(update(1, 1, "/country italy"))
+        for i in range(2, 5):
+            self.bot.handle_update(update(i, 1, "old context"))
+        self.bot.handle_update(update(5, 1, "/reset"))
+        self.assertIsNone(self.bot.sessions[1].country)
+        self.assertEqual(self.bot.sessions[1].history, [])
+        self.bot.handle_update(update(6, 1, "still limited"))
+        self.assertEqual(len(self.agent.calls), 3)
+        self.now += 61
+        self.bot.handle_update(update(7, 1, "new"))
+        self.assertEqual(self.agent.calls[-1], ("new", None, []))
+
+    def test_global_budget_limits_independent_chats(self):
+        bot = TelegramBot(self.api, self.agent, clock=lambda: self.now, global_requests=1)
+        bot.handle_update(update(1, 1, "first"))
+        bot.handle_update(update(2, 2, "second"))
+        self.assertEqual(len(self.agent.calls), 1)
+        self.assertEqual(bot.metrics_snapshot()["global_limited"], 1)
+        self.now += 61
+        bot.handle_update(update(3, 2, "second"))
+        self.assertEqual(len(self.agent.calls), 2)
+
+    def test_poll_expires_idle_sessions_without_new_message(self):
+        self.bot.handle_update(update(1, 1, "old question"))
+        self.now += 101
+        queue = iter([[], TelegramError(409)])
+
+        def fetch(offset):
+            response = next(queue)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        self.api.get_updates = fetch
+        self.assertEqual(self.bot.poll(), 1)
+        self.assertEqual(len(self.bot.sessions), 0)
+
+    def test_rate_rejected_delivery_retries_once(self):
+        delays = []
+        attempts = []
+        original_send = self.api.send_text
+
+        def send(chat_id, text):
+            attempts.append(chat_id)
+            if len(attempts) == 1:
+                raise TelegramError(429, 2)
+            original_send(chat_id, text)
+
+        self.api.send_text = send
+        bot = TelegramBot(self.api, self.agent, send_sleeper=delays.append)
+        bot.handle_update(update(1, 1, "question"))
+        self.assertEqual(attempts, [1, 1])
+        self.assertEqual(delays, [2])
+        self.assertEqual(len(self.api.messages), 1)
+        self.assertEqual(bot.metrics_snapshot()["delivery_retries"], 1)
+
+    def test_ambiguous_delivery_does_not_retry_and_batch_continues(self):
+        attempts = []
+        original_send = self.api.send_text
+
+        def send(chat_id, text):
+            attempts.append(chat_id)
+            if len(attempts) == 1:
+                raise TelegramError()
+            original_send(chat_id, text)
+
+        self.api.send_text = send
+        with self.assertLogs("telegram_bot", level="WARNING") as logs:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                offset = self.bot._process_batch(pool, [update(1, 1, "private first"),
+                                                        update(2, 1, "private second")], 0)
+        self.assertEqual(offset, 3)
+        self.assertEqual(attempts, [1, 1])
+        self.assertEqual(len(self.api.messages), 1)
+        self.assertEqual(self.agent.calls[1][2], [])
+        self.assertEqual(self.bot.metrics_snapshot()["delivery_failed"], 1)
+        self.assertNotIn("private first", "\n".join(logs.output))
 
 
 class TransportTests(unittest.TestCase):

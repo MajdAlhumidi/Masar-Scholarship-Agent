@@ -1,10 +1,10 @@
 """Real Model Context Protocol server (optional SDK), using local stdio."""
 import argparse
-from config import load_env
 from knowledge import KnowledgeBase
 from mcp.server.fastmcp import FastMCP
 
-load_env()
+# The parent passes only the embedding configuration needed by this child.
+# Do not load .env here: Telegram and admin credentials are unrelated to retrieval.
 
 def build_server(db_path=None):
     mcp = FastMCP("scholarship-knowledge")

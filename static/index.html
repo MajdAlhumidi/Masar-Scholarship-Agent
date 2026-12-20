@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#162b39">
+  <title>مسار | مساعد المنح الدراسية</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="القائمة الرئيسية">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"><span class="compass"></span></div>
+        <div><strong>مسار<span class="brand-period">.</span></strong><small>مساعد المنح الدراسية</small></div>
+        <button id="close-sidebar" class="icon-button sidebar-close" aria-label="إغلاق القائمة"><span class="close-icon" aria-hidden="true"></span></button>
+      </div>
+      <button id="new-chat" class="button new-chat"><span class="plus-icon" aria-hidden="true"></span> محادثة جديدة</button>
+      <nav class="country-nav" aria-label="اختيار بلد الدراسة">
+        <div class="nav-heading">وجهة الدراسة</div>
+        <button class="country active" data-country="" aria-pressed="true"><span class="country-symbol globe" aria-hidden="true"></span><span>جميع الدول</span></button>
+        <button class="country" data-country="italy" aria-pressed="false"><span class="country-symbol flag flag-italy" aria-hidden="true"></span><span>إيطاليا</span></button>
+        <button class="country" data-country="hungary" aria-pressed="false"><span class="country-symbol flag flag-hungary" aria-hidden="true"></span><span>هنغاريا</span></button>
+        <button class="country" data-country="romania" aria-pressed="false"><span class="country-symbol flag flag-romania" aria-hidden="true"></span><span>رومانيا</span></button>
+        <button class="country" data-country="uk" aria-pressed="false"><span class="country-symbol flag flag-uk" aria-hidden="true"></span><span>بريطانيا</span></button>
+      </nav>
+      <div class="section-divider"></div>
+      <section class="knowledge-nav" aria-label="قاعدة المعرفة">
+        <div class="nav-heading">قاعدة المعرفة</div>
+        <button id="open-import" class="side-action"><span class="side-icon upload-icon" aria-hidden="true"></span> استيراد مصدر</button>
+        <div class="knowledge-status">
+          <div id="source-stats" class="stats" aria-live="polite"><span class="status-dot"></span> جاري التحقق من المصادر</div>
+          <div id="semantic-status" class="capabilities" hidden aria-live="polite"></div>
+          <div id="service-status" class="capabilities" hidden></div>
+        </div>
+      </section>
+      <div class="side-bottom">
+        <div class="privacy-note"><span class="lock-icon" aria-hidden="true"></span><div><strong>خصوصية الطلاب</strong><p>استورد المحادثات المصرّح بها فقط، دون بيانات شخصية.</p></div></div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-title">
+          <button id="toggle-sidebar" class="icon-button mobile-only" aria-label="فتح القائمة" aria-expanded="false"><span class="menu-icon" aria-hidden="true"></span></button>
+          <div class="page-context"><span>وجهة الدراسة</span><strong id="current-country">جميع الدول</strong></div>
+        </div>
+        <div class="topbar-end">
+          <span id="mode-indicator" class="mode-badge"><span class="status-dot"></span><span>جاري الاتصال</span></span>
+          <button id="toggle-evidence" class="evidence-toggle" aria-label="عرض المصادر" aria-expanded="false"><span class="panel-icon" aria-hidden="true"></span><span>المصادر</span></button>
+        </div>
+      </header>
+
+      <section id="chat-scroll" class="chat-scroll" aria-label="المحادثة">
+        <div id="welcome" class="welcome">
+          <div class="hero-mark" aria-hidden="true"><span class="compass"></span></div>
+          <h1>إلى أين تأخذك خطوتك القادمة؟</h1>
+          <p class="intro">اسأل عن المنح وشروطها وتجارب الطلاب السوريين. يساعدك مسار على البحث بمصادر واضحة، واتخاذ خطوتك التالية بثقة.</p>
+          <div class="suggestion-heading"><span>ابدأ بسؤال</span></div>
+          <div class="suggestions" aria-label="أسئلة مقترحة">
+            <button class="suggestion" data-topic="start" data-question="من وين أبدأ إذا بدي قدم على منحة كطالب سوري؟">
+              <span class="suggestion-icon icon-route" aria-hidden="true"></span><span class="suggestion-copy"><strong>كيف أبدأ التقديم؟</strong><small>الفرص والخطوات الأولى</small></span><span class="suggestion-arrow" aria-hidden="true">←</span>
+            </button>
+            <button class="suggestion" data-topic="documents" data-question="شو الأوراق اللي لازم جهزها للتقديم على المنح كطالب سوري؟">
+              <span class="suggestion-icon icon-doc" aria-hidden="true"></span><span class="suggestion-copy"><strong>شو الأوراق المطلوبة؟</strong><small>الشهادات والترجمة والتصديق</small></span><span class="suggestion-arrow" aria-hidden="true">←</span>
+            </button>
+            <button class="suggestion" data-topic="official" data-question="وين بلاقي المصادر الرسمية للتقديم على المنح كطالب سوري؟">
+              <span class="suggestion-icon icon-search" aria-hidden="true"></span><span class="suggestion-copy"><strong>وين المصادر الرسمية؟</strong><small>بوابات المنح وشروط الأهلية</small></span><span class="suggestion-arrow" aria-hidden="true">←</span>
+            </button>
+            <button class="suggestion" data-topic="community" data-question="شو في تجارب للطلاب السوريين اللي قدموا على المنح؟">
+              <span class="suggestion-icon icon-chat" aria-hidden="true"></span><span class="suggestion-copy"><strong>شو تجارب الطلاب؟</strong><small>نصائح من المتقدمين السابقين</small></span><span class="suggestion-arrow" aria-hidden="true">←</span>
+            </button>
+          </div>
+        </div>
+        <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions text"></div>
+      </section>
+
+      <div class="composer-wrapper">
+        <form class="composer" id="chat-form">
+          <label class="sr-only" for="question">اسأل عن منحة</label>
+          <textarea id="question" name="question" rows="1" maxlength="2000" placeholder="اسأل عن منحة، أوراق التقديم أو شروط الأهلية..." required></textarea>
+          <div class="composer-actions">
+            <span class="compose-context"><span class="context-pin" aria-hidden="true"></span><span id="composer-country">جميع الدول</span></span>
+            <button class="send" id="send" type="submit" aria-label="إرسال السؤال"><span>إرسال</span><span class="send-arrow" aria-hidden="true">↑</span></button>
+          </div>
+        </form>
+        <p class="composer-note">تحقق من المواعيد والشروط عبر الموقع الرسمي قبل التقديم.</p>
+      </div>
+    </main>
+
+    <aside id="evidence" class="evidence" aria-label="مصادر البحث والأدوات">
+      <div class="evidence-header">
+        <div class="evidence-heading"><div class="evidence-mark"><span class="icon-search" aria-hidden="true"></span></div><div><h2>مسار البحث</h2><p>الأدلة التي تستند إليها الإجابة</p></div></div>
+        <button id="close-evidence" class="icon-button mobile-close" aria-label="إغلاق المصادر"><span class="close-icon" aria-hidden="true"></span></button>
+      </div>
+      <section class="evidence-section workflow-section">
+        <h3>خطوات الإيجنت</h3>
+        <div id="tool-steps" class="empty-state"><p>ستظهر خطوات البحث عند طرح سؤال.</p></div>
+      </section>
+      <section class="evidence-section sources-section">
+        <h3>المصادر المسترجعة <span class="source-count" id="source-count">0</span></h3>
+        <div class="source-key"><span><i class="key-dot official-dot"></i> مرجع رسمي</span><span><i class="key-dot community-dot"></i> تجربة طالب</span></div>
+        <div id="sources" class="empty-state"><p>ستظهر هنا المصادر مع نوعها ومدى التحقق منها.</p></div>
+      </section>
+    </aside>
+  </div>
+
+  <div id="overlay" class="overlay" hidden></div>
+  <dialog id="import-dialog" class="import-dialog" aria-labelledby="import-heading">
+    <form id="import-form">
+      <div class="dialog-heading"><div><h2 id="import-heading">استيراد مصدر معرفة</h2><p>أضف نصاً رسمياً أو تجربة موثقة لتصبح قابلة للبحث.</p></div><button id="close-import" type="button" class="icon-button" aria-label="إغلاق"><span class="close-icon" aria-hidden="true"></span></button></div>
+      <label for="import-title">اسم المصدر</label><input id="import-title" name="title" placeholder="مثال: تجربة طلاب منحة إيطاليا" maxlength="150" required>
+      <div class="form-grid">
+        <div><label for="import-country">البلد</label><select id="import-country" name="country"><option value="">عام / متعدد الدول</option><option value="italy">إيطاليا</option><option value="hungary">هنغاريا</option><option value="romania">رومانيا</option><option value="uk">بريطانيا</option></select></div>
+        <div><label for="import-kind">نوع المصدر</label><select id="import-kind" name="kind"><option value="community">تجربة طلاب</option><option value="official">مصدر رسمي</option></select></div>
+      </div>
+      <label for="import-format">صيغة البيانات</label><select id="import-format" name="format"><option value="text">نص عادي</option><option value="whatsapp">WhatsApp TXT</option><option value="telegram">Telegram JSON</option></select>
+      <label for="source-url">رابط المصدر <span class="optional">(اختياري)</span></label><input id="source-url" type="url" name="source_url" maxlength="1000" placeholder="https://..." dir="ltr">
+      <label for="import-file">اختر ملفاً أو الصق النص أدناه</label><input id="import-file" type="file" accept=".txt,.json,text/plain,application/json">
+      <label class="sr-only" for="import-text">محتوى المصدر</label><textarea id="import-text" name="text" rows="5" placeholder="محتوى المصدر..." required></textarea>
+      <label class="consent"><input type="checkbox" id="import-consent" required><span>لدي إذن باستخدام هذه البيانات، وأؤكد إزالة أو حماية أي معلومات شخصية من المحتوى.</span></label>
+      <p id="import-privacy" class="import-notice" hidden>عند تفعيل خدمات الذكاء الاصطناعي السحابية، قد تتم معالجة السؤال ومقتطفات المصادر المنقّحة عبر الخدمات الخارجية. لا تستورد بيانات شخصية أو سرية.</p>
+      <div id="import-feedback" class="feedback" role="status"></div>
+      <button id="import-submit" class="button primary" type="submit">إضافة إلى قاعدة المعرفة</button>
+    </form>
+  </dialog>
+</body>
+</html>

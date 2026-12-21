@@ -10,6 +10,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from urllib.parse import urlparse
+from config import get_llm_config, llm_configured
 
 SYSTEM_PROMPT = """
 أنت مساعد بحث في المنح الجامعية للطلاب السوريين. استعمل أدوات البحث قبل تقديم معلومات
@@ -371,7 +372,7 @@ class ScholarshipAgent:
                         note("search_official_web", "error", "تعذر الوصول لمصادر الويب.", started=started)
                 return register(web_cache, "official")
 
-        if os.getenv("OPENAI_API_KEY") and not state.expired():
+        if llm_configured() and not state.expired():
             started = time.monotonic()
             try:
                 final = self._run_langchain(question, selected, history, lookup, web_lookup, state)
@@ -476,7 +477,7 @@ class ScholarshipAgent:
             """Search official portals using the current sanitized user question; query is advisory."""
             return bounded(web_lookup, query)
 
-        model = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0,
+        model = ChatOpenAI(**get_llm_config(), temperature=0,
                            timeout=max(0.1, min(12.0, state.remaining())), max_retries=0, max_tokens=1600)
         agent = create_agent(model=model, tools=[search_official_sources, search_student_experiences, search_official_web],
                              middleware=[model_budget], system_prompt=SYSTEM_PROMPT + "\nالحد الأقصى 6 استدعاءات بحث.")

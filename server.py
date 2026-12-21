@@ -13,7 +13,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from config import ROOT, load_env
+from config import ROOT, load_env, llm_configured
 from knowledge import KnowledgeBase
 from agent import ScholarshipAgent
 from public_sources import load_packaged_snapshots
@@ -52,7 +52,7 @@ def _env_int(name, default, low, high):
 
 
 def mode():
-    return 'agent' if os.environ.get('OPENAI_API_KEY') and importlib.util.find_spec('langchain_openai') and importlib.util.find_spec('langchain') else 'offline'
+    return 'agent' if llm_configured() and importlib.util.find_spec('langchain_openai') and importlib.util.find_spec('langchain') else 'offline'
 
 
 def country_value(value):

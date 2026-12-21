@@ -32,7 +32,7 @@ class HttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.patch = patch.dict('os.environ', {'OPENAI_API_KEY': '', 'TAVILY_API_KEY': '', 'USE_MCP': '0', 'SCHOLARSHIP_EMBEDDINGS_PROVIDER': 'off'})
+        cls.patch = patch.dict('os.environ', {'LLM_PROVIDER': 'openai', 'OPENAI_MODEL': 'gpt-4o-mini', 'OPENAI_API_KEY': '', 'TAVILY_API_KEY': '', 'USE_MCP': '0', 'SCHOLARSHIP_EMBEDDINGS_PROVIDER': 'off'})
         cls.patch.start()
         cls.kb = KnowledgeBase(Path(cls.tmp.name) / 'integration.sqlite3')
         cls.token = secrets.token_urlsafe(32)
@@ -76,6 +76,22 @@ class HttpTests(unittest.TestCase):
         self.assertIn('total', payload['stats'])
         self.assertIs(payload['import_enabled'], True)
         self.assertNotIn(self.token.encode('ascii'), body)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'zai', 'ZAI_MODEL': 'glm-5.3-flash', 'ZAI_API_KEY': 'synthetic-zai-key', 'OPENAI_API_KEY': ''})
+    def test_status_reports_configured_zai_agent(self):
+        with patch('server.importlib.util.find_spec', return_value=object()):
+            status, body = self.request('/api/status')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['mode'], 'agent')
+        self.assertNotIn(b'synthetic-zai-key', body)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'zai', 'ZAI_MODEL': 'glm-5.3-flash', 'ZAI_API_KEY': '', 'OPENAI_API_KEY': 'synthetic-openai-key'})
+    def test_status_stays_offline_when_selected_zai_key_is_missing(self):
+        with patch('server.importlib.util.find_spec', return_value=object()):
+            status, body = self.request('/api/status')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['mode'], 'offline')
+        self.assertNotIn(b'synthetic-openai-key', body)
 
     def test_chat(self):
         status, body = self.request('/api/chat', {'country': 'italy', 'question': 'Italian scholarships official portals', 'history': []})

@@ -19,7 +19,7 @@ class FakeKnowledge:
                      text="رسالة تجريبية test@example.com +963 999 123 456", url=None, date=None)]
 
 class Tests(unittest.TestCase):
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_offline_labels_privacy(self):
         kb = FakeKnowledge()
         result = ScholarshipAgent(kb).answer("شو منح إيطاليا؟")
@@ -29,19 +29,19 @@ class Tests(unittest.TestCase):
         self.assertNotIn("test@example.com", str(result))
         self.assertNotIn("999 123 456", str(result))
         self.assertTrue(all(c[1]=="italy" for c in kb.calls))
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_context(self):
         kb=FakeKnowledge()
         ScholarshipAgent(kb).answer("وشو الأوراق؟", history=[{"role":"user","content":"منح هنغاريا للماجستير"}])
         self.assertIn("هنغاريا", kb.calls[0][0])
         self.assertEqual(kb.calls[0][1], "hungary")
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_bad_citations(self):
         with patch.object(ScholarshipAgent, "_run_langchain", return_value="منحة وهمية [S99]"):
             r=ScholarshipAgent(FakeKnowledge()).answer("منح إيطاليا")
         self.assertEqual(r["mode"], "offline")
         self.assertNotIn("وهمية", r["answer"])
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_valid_citations(self):
         def model(question, country, history, lookup, web, state):
             return selected_quotes(lookup(question, "official"))
@@ -63,8 +63,15 @@ class Tests(unittest.TestCase):
 
 
 class ExtendedTests(unittest.TestCase):
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"synthetic-openai-key", "TAVILY_API_KEY":"", "USE_MCP":""}, clear=True)
     def test_real_agent_code_with_mocked_langchain_tool_loop(self):
+        self._assert_mocked_tool_loop({"model":"gpt-4o-mini", "api_key":"synthetic-openai-key"})
+
+    @patch.dict(os.environ, {"LLM_PROVIDER":"zai", "ZAI_MODEL":"glm-5.3-flash", "ZAI_API_KEY":"synthetic-zai-key", "ZAI_BASE_URL":"https://api.z.ai/api/paas/v4", "TAVILY_API_KEY":"", "USE_MCP":""}, clear=True)
+    def test_real_zai_agent_without_openai_key(self):
+        self._assert_mocked_tool_loop({"model":"glm-5.3-flash", "api_key":"synthetic-zai-key", "base_url":"https://api.z.ai/api/paas/v4"})
+
+    def _assert_mocked_tool_loop(self, expected_config):
         """Run the production tool construction and closure code, without API calls."""
         import sys
         import types
@@ -75,6 +82,10 @@ class ExtendedTests(unittest.TestCase):
         modules["langchain_core.tools"].tool = lambda fn: fn
         modules["langchain.agents.middleware"].wrap_model_call = lambda fn: fn
         def model(**kwargs):
+            for key, value in expected_config.items():
+                self.assertEqual(kwargs[key], value)
+            if "base_url" not in expected_config:
+                self.assertNotIn("base_url", kwargs)
             self.assertEqual(kwargs["max_retries"], 0)
             self.assertEqual(kwargs["max_tokens"], 1600)
             self.assertLessEqual(kwargs["timeout"], 12)
@@ -111,7 +122,21 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual({x["citation"] for x in r["sources"]}, {"S1", "S2"})
         self.assertEqual(len(r["sources"]), 2)
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"zai", "ZAI_MODEL":"glm-5.3-flash", "ZAI_API_KEY":"", "OPENAI_API_KEY":"synthetic-openai-key", "TAVILY_API_KEY":"", "USE_MCP":""}, clear=True)
+    def test_missing_zai_key_does_not_fall_back_to_openai(self):
+        with patch.object(ScholarshipAgent, "_run_langchain") as model:
+            r = ScholarshipAgent(FakeKnowledge()).answer("Italy scholarships")
+        model.assert_not_called()
+        self.assertEqual(r["mode"], "offline")
+
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_API_KEY":"", "ZAI_API_KEY":"synthetic-zai-key", "ZAI_MODEL":"glm-5.3-flash", "TAVILY_API_KEY":"", "USE_MCP":""}, clear=True)
+    def test_missing_openai_key_does_not_fall_back_to_zai(self):
+        with patch.object(ScholarshipAgent, "_run_langchain") as model:
+            r = ScholarshipAgent(FakeKnowledge()).answer("Italy scholarships")
+        model.assert_not_called()
+        self.assertEqual(r["mode"], "offline")
+
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_unknown_additional_id_and_url_fail_closed(self):
         def fake(question, country, history, lookup, web, state):
             row = lookup(question, "official")[0]
@@ -123,7 +148,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertNotIn("example.invalid", r["answer"])
         self.assertNotIn("S99", r["answer"])
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_only_cited_sources_returned(self):
         def fake(question, country, history, lookup, web, state):
             lookup(question, "official")
@@ -133,7 +158,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual(r["mode"], "agent")
         self.assertEqual([s["citation"] for s in r["sources"]], ["S2"])
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":"1"})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":"1"})
     def test_mcp_failure_only_attempted_once(self):
         kb=FakeKnowledge()
         with patch("mcp_client.search_via_mcp", side_effect=ImportError) as m:
@@ -142,7 +167,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual(len(kb.calls), 2)
         self.assertIn("unavailable", [s["status"] for s in result["steps"] if s["tool"]=="mcp_search"])
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":"1"})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":"1"})
     def test_mcp_returns_same_source_schema(self):
         kb=FakeKnowledge()
         kb.db_path="test-db.sqlite3"
@@ -156,7 +181,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertFalse(kb.calls)
         self.assertEqual(len(r["sources"]),2)
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"test", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"test", "TAVILY_API_KEY":"test", "USE_MCP":""})
     def test_web_does_not_forward_model_generated_query(self):
         def fake(question, country, history, lookup, web, state):
             web("private student chat content")
@@ -175,7 +200,7 @@ class ExtendedTests(unittest.TestCase):
         from agent import redact
         self.assertIn("2026-12-20", redact("تاريخ 2026-12-20"))
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_known_citation_does_not_validate_invented_claim(self):
         def fake(question, country, history, lookup, web, state):
             row = lookup(question, "official")[0]
@@ -185,7 +210,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual(r["mode"], "offline")
         self.assertNotIn("مضمونة", r["answer"])
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_quote_cannot_omit_negation_mid_sentence(self):
         class KB(FakeKnowledge):
             def search(self, *args, **kwargs):
@@ -200,7 +225,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual(r["mode"], "offline")
         self.assertIn("لا تضمن", r["answer"])
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_explicit_new_country_and_comparison(self):
         history = [{"role":"user", "content":"منح إيطاليا للماجستير"}]
         kb = FakeKnowledge()
@@ -212,7 +237,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual({c[1] for c in kb.calls}, {"italy", "hungary"})
         self.assertEqual({s["country"] for s in result["sources"]}, {"italy", "hungary"})
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"test", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_long_question_suffix_reaches_model_and_search(self):
         kb = FakeKnowledge()
         tail = " important final question"
@@ -228,7 +253,7 @@ class ExtendedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ScholarshipAgent(kb).answer(question + "!")
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"test", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"", "TAVILY_API_KEY":"test", "USE_MCP":""})
     def test_live_excerpt_visible_despite_local_results(self):
         class ManyRecords(FakeKnowledge):
             def search(self, query, country=None, kind=None, limit=6):
@@ -239,7 +264,7 @@ class ExtendedTests(unittest.TestCase):
         self.assertEqual(r["sources"][0]["id"], "live")
         self.assertIn("Current portal excerpt", r["answer"])
 
-    @patch.dict(os.environ, {"OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
+    @patch.dict(os.environ, {"LLM_PROVIDER":"openai", "OPENAI_MODEL":"gpt-4o-mini", "OPENAI_API_KEY":"", "TAVILY_API_KEY":"", "USE_MCP":""})
     def test_request_deadline_returns_without_waiting_for_slow_provider(self):
         release = threading.Event()
         complete = threading.Event()

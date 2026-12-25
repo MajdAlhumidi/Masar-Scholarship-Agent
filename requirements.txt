@@ -1,0 +1,9 @@
+langchain==1.7.1
+langchain-openai==1.8.11
+tavily-python==0.8.5
+python-telegram-bot==22.8
+python-dotenv==1.2.4
+pydantic==2.14.4
+httpx==0.28.1
+PyMuPDF==1.28.2
+Babel==2.17.0

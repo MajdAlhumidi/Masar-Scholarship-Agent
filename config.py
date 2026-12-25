@@ -1,64 +1,39 @@
-"""Local configuration for the selected LLM provider and other services."""
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+from dotenv import load_dotenv
 
-ENV_KEYS = frozenset({
-    'OPENAI_API_KEY', 'OPENAI_MODEL',
-    'LLM_PROVIDER', 'ZAI_API_KEY', 'ZAI_MODEL', 'ZAI_BASE_URL',
-    'TAVILY_API_KEY', 'USE_MCP', 'PORT',
-    'SCHOLARSHIP_EMBEDDINGS_PROVIDER', 'SCHOLARSHIP_EMBEDDINGS_MODEL',
-    'SCHOLARSHIP_ALLOW_EXTERNAL_EMBEDDINGS', 'SCHOLARSHIP_EMBEDDINGS_MAX_NEW',
-    'TELEGRAM_BOT_TOKEN', 'TELEGRAM_WORKERS', 'TELEGRAM_GLOBAL_REQUESTS_PER_MINUTE',
-    'MASAR_ADMIN_TOKEN', 'MASAR_HTTP_WORKERS',
-    'MASAR_CHAT_CONCURRENCY', 'MASAR_CHAT_REQUESTS_PER_MINUTE',
-})
+ENV_FILE = Path(__file__).with_name(".env")
 
 
-def load_env():
-    path = ROOT / '.env'
-
-    if path.exists():
-        for line in path.read_text(encoding='utf-8-sig').splitlines():
-            line = line.strip()
-
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-
-            key, value = line.split('=', 1)
-            key = key.strip()
-            value = value.strip()
-
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-                value = value[1:-1]
-
-            if key in ENV_KEYS:
-                os.environ.setdefault(key, value)
+@dataclass(frozen=True, repr=False)
+class Settings:
+    telegram_token: str
+    zai_key: str
+    tavily_key: str
+    model: str
+    admin_id: int | None = None
+    admin_username: str = ""
 
 
-def get_llm_config():
-    """Return ChatOpenAI arguments for exactly the selected provider."""
-    provider = os.getenv("LLM_PROVIDER", "openai").strip().lower() or "openai"
+def load_settings() -> Settings:
+    load_dotenv(ENV_FILE, interpolate=False)
+    keys = ("TELEGRAM_BOT_TOKEN", "ZAI_API_KEY", "TAVILY_API_KEY")
+    missing = [key for key in keys if not os.getenv(key, "").strip()]
+    if missing:
+        raise SystemExit("أضف القيم التالية إلى ملف .env ثم أعد التشغيل\n" + ", ".join(missing))
 
-    if provider == "zai":
-        return {
-            "model": os.getenv("ZAI_MODEL", "").strip(),
-            "api_key": os.getenv("ZAI_API_KEY", "").strip(),
-            "base_url": os.getenv("ZAI_BASE_URL", "").strip() or "https://api.z.ai/api/paas/v4",
-        }
+    admin = os.getenv("ADMIN_ID", "").strip()
+    if admin and not (admin.isascii() and admin.isdecimal() and len(admin) <= 16
+                      and 0 < int(admin) < 2**52):
+        raise SystemExit("استخدم رقم حساب تلغرام من /myid في ADMIN_ID أو اترك الحقل فارغًا.")
 
-    if provider == "openai":
-        return {
-            "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
-            "api_key": os.getenv("OPENAI_API_KEY", "").strip(),
-        }
-
-    # Unknown provider or incomplete settings must not fall through to a
-    # different provider or accidentally use its credentials.
-    return {"model": "", "api_key": ""}
-
-
-def llm_configured():
-    settings = get_llm_config()
-    return bool(settings["model"] and settings["api_key"])
+    return Settings(
+        telegram_token=os.environ["TELEGRAM_BOT_TOKEN"].strip(),
+        zai_key=os.environ["ZAI_API_KEY"].strip(),
+        tavily_key=os.environ["TAVILY_API_KEY"].strip(),
+        model=os.getenv("ZAI_MODEL", "").strip() or "glm-5.3-flash",
+        admin_id=int(admin) if admin else None,
+        admin_username=os.getenv("ADMIN_USERNAME", "").strip().lstrip("@"),
+    )

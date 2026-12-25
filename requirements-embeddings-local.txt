@@ -1,2 +1,0 @@
-# Optional; the local model must already be downloaded / cached.
-sentence-transformers>=3.0,<6

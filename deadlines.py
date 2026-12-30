@@ -214,6 +214,40 @@ def find_application_period(text: str) -> tuple[str, str, str]:
     return "", "", ""
 
 
+OPENING = re.compile(
+    r"\b(?:applications?|registration)(?: period| window)?(?: for [^.!?؛]{2,75}?)? "
+    r"(?:opening(?: date)?|(?:will )?(?:open(?:s|ed)?|start(?:s|ed)?|begin(?:s)?)"
+    r"|(?:are |is |will be )?(?:open|accepted) (?=from |as of )|(?=from ))"
+    r"(?: ?(?:from|on|as of))?[: ]+"
+    r"|\b(?:le candidature (?:si )?aprono|apertura (?:delle candidature|delle domande))(?: il| dal)? "
+    r"|(?:при[её]м заявок|регистрация) (?:начинается|начн[её]тся|открывается)(?: с)? "
+    r"|(?:يبدأ|يفتح|فتح) (?:باب |استقبال )?(?:التقديم|التسجيل|الطلبات)(?: في| من| اعتبارًا من)?[: ]+", re.I,
+)
+
+
+def find_openings(text: str):
+    """Yield explicit opening dates, excluding publication, enrolment and local deadlines."""
+    if not OPENING.search(text):
+        return
+    for quote, line, _ in _passages(text):
+        part = OPENING.search(line)
+        if not part or UNCONFIRMED.search(re.sub(r"\bnon[- ](?:european|eu)\b", "", line)):
+            continue
+        if (LOCAL.search(line) or COMPLETION.search(line) or EXTENSION.search(line)
+                or re.search(r"\b(?:renewal|exchange|tentative|proposed|expected|provisional)\b|التجديد|مبدئي", line)):
+            continue
+        start, end = read_period(line)
+        if not start:
+            match = DATE.match(line, part.end())
+            if not match or len(list(DATE.finditer(line))) != 1:
+                continue
+            try:
+                start = read_date(match)
+            except ValueError:
+                continue
+        yield quote, start.isoformat(), end.isoformat() if end else ""
+
+
 def find_extension(text: str, today: date) -> tuple[str, str] | None:
     """Return a confirmed application extension, never a renewal or event date."""
     found = {}

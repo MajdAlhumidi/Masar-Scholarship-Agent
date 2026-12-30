@@ -10,10 +10,14 @@ from catalog import official_url, valid_url
 from documents import ERROR_PAGE
 
 ACTION = re.compile(
-    r"\b(?:apply(?: now| here| online)?|start (?:your )?application|application (?:portal|form)"
+    r"\b(?:apply(?: now| here| online)?|start (?:your )?application|application (?:portal|platform|form)"
     r"|submit (?:your |an |the )?(?:online )?application|register(?: now| here| online)?"
     r"|registration to my app|candidati|presenta domanda|подать заявку|зарегистрироваться)\b"
-    r"|التقديم (?:الإلكتروني|الآن|عبر)|قدّم الآن|رابط (?:التقديم|التسجيل)|سجّل الآن", re.I,
+    r"|التقديم (?:الإلكتروني|الآن|عبر)|قدّم الآن|(?:رابط|بوابة|منصة) (?:التقديم|التسجيل)|سجّل الآن", re.I,
+)
+PORTAL_LABEL = re.compile(
+    r"\b(?:application (?:portal|platform|form)|apply (?:now|online)|подать заявку)\b"
+    r"|(?:بوابة|منصة) (?:التقديم|التسجيل)", re.I,
 )
 TEXT_LINK = re.compile(r"""https://[^\s<>"']{4,1500}""")
 NON_PORTAL = re.compile(
@@ -72,8 +76,8 @@ async def _available(http, url, allowed):
                     if response.has_redirect_location:
                         target = target.join(response.headers["location"])
                         continue
-                    if response.status_code == 403 and target.host == "sodrujestvo.org":
-                        return None  # Public university link; automated access is restricted.
+                    if response.status_code in {403, 429, 503}:
+                        return None  # Distinguish an inconclusive check from a rejected destination.
                     mime = response.headers.get("content-type", "").split(";")[0].lower()
                     if response.status_code != 200 or mime not in {"", "text/html", "application/xhtml+xml", "text/plain"}:
                         return False
@@ -81,14 +85,21 @@ async def _available(http, url, allowed):
                         html = data.decode("utf-8", errors="ignore")
                         title = re.search(r"<title[^>]*>\s*([^<]+)", html, re.I)
                         start = title[1] if title else re.sub("<[^>]*>", "", html).strip()
-                        return bool(html.strip()) and not ERROR_PAGE.match(start)
-    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, ValueError):
-        pass
+                        if re.search(r"(?:survey|form) (?:is not active|has expired|is no longer available)", html, re.I):
+                            return False
+                        if ERROR_PAGE.match(start):
+                            return None if re.match(r"just a moment|verify you are human", start, re.I) else False
+                        return bool(html.strip())
+    except (TimeoutError, httpx.TransportError):
+        return None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return False
     return False
 
 
-async def application_links(http, sources, *, allowed=official_url):
+async def application_links(http, sources, *, allowed=official_url, checked=None):
     candidates = {}
+    published = set()
     guide = ""
     for source in sources:
         if not valid_url(source.url) or not allowed(source.url):
@@ -97,14 +108,20 @@ async def application_links(http, sources, *, allowed=official_url):
             if label in DEGREES.values() and urlsplit(source.url).hostname == "olymp.rudn.ru":
                 guide = source.url
             candidates.setdefault(url, label)
+        # Only an explicit button on a verified page can vouch for an unreachable portal.
+        published.update(url for label, url in source.applications
+                         if url in candidates and PORTAL_LABEL.search(label) and not NON_PORTAL.search(label))
     # A navigation item called "Apply" can coexist with a more specific application portal.
     urls = sorted(candidates, key=lambda u: (candidates[u] not in DEGREES.values(), not DIRECT.search(u)))[:3]
-    success = await asyncio.gather(*(_available(http, url, allowed) for url in urls))
+    checked = {} if checked is None else checked
+    pending = [url for url in urls if url not in checked]
+    checked.update(zip(pending, await asyncio.gather(*(_available(http, url, allowed) for url in pending))))
+    success = [checked[url] for url in urls]
     links = [(candidates[url], url) for url, ok in zip(urls, success) if ok]
     if not links:
         links = [(candidates[url] + " · من موقع الجامعة، تعذّر فحص البوابة", url)
                  for url, ok in zip(urls, success)
-                 if ok is None and urlsplit(url).hostname == "sodrujestvo.org"]
+                 if ok is None and (url in published or urlsplit(url).hostname == "sodrujestvo.org")]
     if guide and len(links) < len(urls):
         links.append(("صفحة التسجيل حسب المرحلة", guide))
     return links if guide else links[:1]

@@ -72,22 +72,25 @@ async def university_domains(http, urls, country="") -> set[str]:
         return set()
 
 
+async def lookup(research, query: str, *, timeout=12, max_results=9, **options):
+    """Share the search budget between discovery and verification."""
+    key = query.casefold()
+    if len(research.queries) >= MAX_SEARCHES or key in research.queries:
+        return []
+    research.queries.add(key)
+    try:
+        data = await research.client.search(query=query, search_depth="basic", max_results=max_results,
+                                            include_answer=False, timeout=timeout, **options)
+        return data.get("results", [])[:max_results]
+    except Exception as error:
+        research.failures += 1
+        logger.warning("Tavily failed (%s)", type(error).__name__)
+        return []
+
+
 async def discover(research, query: str) -> dict[str, str]:
     """Keep only verified URLs. Search-result text is never used to answer."""
-    async def run(q, **options):
-        if len(research.queries) >= MAX_SEARCHES or q.casefold() in research.queries:
-            return []
-        research.queries.add(q.casefold())
-        try:
-            data = await research.client.search(query=q, search_depth="basic", max_results=9,
-                                                include_answer=False, timeout=12, **options)
-            return data.get("results", [])[:9]
-        except Exception as error:
-            research.failures += 1
-            logger.warning("Tavily failed (%s)", type(error).__name__)
-            return []
-
-    calls = [run(query)]
+    calls = [lookup(research, query)]
     country = research.country
     year = date.today().year + (date.today().month >= 8)
     if country and not research.queries:
@@ -101,7 +104,7 @@ async def discover(research, query: str) -> dict[str, str]:
         }.get(country, f'{country_name(country)} university grants fellowships international applicants '
                        f'all nationalities tuition funding apply {year}')
         domains = UNIVERSITIES.get(country, "").split()
-        calls.append(run(focused, **({"include_domains": domains} if domains else {})))
+        calls.append(lookup(research, focused, **({"include_domains": domains} if domains else {})))
 
     # Search for corrections concurrently. Results have to pass document checks too.
     if not research.updates_checked and (country or research.programs or re.search(r"20\d\d", query)):
@@ -112,7 +115,7 @@ async def discover(research, query: str) -> dict[str, str]:
             "IT": "proroga scadenza borse di studio internazionali Italy scholarship deadline extended",
         }.get(country, (country_name(country) + " scholarship" if country else query[:180])
                        + " application deadline extended")
-        calls.append(run(f"{term} {year}"))
+        calls.append(lookup(research, f"{term} {year}"))
 
     candidates, priority = {}, {}
     target = cycle(research.question) or year

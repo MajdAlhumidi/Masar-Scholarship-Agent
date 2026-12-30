@@ -14,6 +14,15 @@ def cycle(text: str) -> int | None:
     return None
 
 
+def intake_year(text: str) -> int | None:
+    """Also recognise calls titled '2027 intake' without an academic year pair."""
+    match = re.search(
+        r"\b(?:intake|academic year|cohort|cycle|دفعة|دورة)[:\s]+(20\d\d)\b"
+        r"|\b(20\d\d)\s+(?:intake|cohort|entry)\b", text[:3500], re.I,
+    )
+    return int(match[1] or match[2]) if match else cycle(text[:3500])
+
+
 def current_sources(sources, today: date, question=""):
     """Apply a PDF's cover year to every page, including undated country lists."""
     requested = cycle(question)

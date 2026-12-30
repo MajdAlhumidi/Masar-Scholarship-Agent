@@ -33,6 +33,7 @@ class Source:
     ocr: bool = False
     domain: str = ""
     incomplete: bool = False
+    documents: tuple[str, ...] = ()
 
     @property
     def trusted(self):
@@ -139,6 +140,18 @@ async def extract_page(research: Research, url: str) -> Document | None:
     return None
 
 
+def document_pages(doc: Document, *, title="", program="", group="", domains=()):
+    """Keep page citations intact for both first-pass and follow-up reading."""
+    host = urlsplit(doc.url).hostname
+    domain = next((d for d in domains if host == d or host.endswith("." + d)), "")
+    for number, text in enumerate(doc.pages, 1):
+        page = number if doc.pdf else 0
+        url = f"{doc.url}#page={page}" if page else doc.url
+        yield Source(title or host, url, text, program, page, group or doc.url,
+                     tuple(doc.applications), number in doc.ocr_pages, domain, doc.incomplete,
+                     tuple(doc.links))
+
+
 async def verify_sources(research: Research, urls: dict[str, str], *, follow_pdf=False,
                          titles=None, parents=None) -> list[dict]:
     """Retain every accepted page. Only model input has a per-document budget."""
@@ -172,22 +185,18 @@ async def verify_sources(research: Research, urls: dict[str, str], *, follow_pdf
                 roots[link] = group
         snippets = []
         next_id = max(research.sources, default=0) + 1
-        for number, text in enumerate(doc.pages, 1):
-            page = number if doc.pdf else 0
-            target = f"{doc.url}#page={page}" if page else doc.url
-            host = urlsplit(target).hostname
-            title = program or (titles or {}).get(group) or host
-            domain = next((d for d in research.domains if host == d or host.endswith("." + d)), "")
-            idx = next_id + number - 1
-            ocr = number in doc.ocr_pages
-            research.sources[idx] = Source(title, target, text, program, page, group,
-                                           tuple(doc.applications), ocr, domain, doc.incomplete)
-            priority = 0 if IMPORTANT.search(text) else 1 if number == 1 else 2
+        titles_by_url = titles or {}
+        pages = document_pages(doc, title=program or titles_by_url.get(url) or titles_by_url.get(group, ""),
+                               program=program, group=group, domains=research.domains)
+        for idx, source in enumerate(pages, next_id):
+            research.sources[idx] = source
+            text = source.text
+            priority = 0 if IMPORTANT.search(text) else 1 if source.page <= 1 else 2
             if text and (priority < 2 or SIGNALS.search(text)):
                 short = exact_passages(text)
                 evidence = " […] ".join(short) if short else passages(text)
-                snippets.append((priority, {"id": idx, "program": program, "title": title, "url": target,
-                                            "ocr": ocr, "text": evidence[:800 if page else 2000]}))
+                snippets.append((priority, {"id": idx, "program": program, "title": source.title, "url": source.url,
+                                            "ocr": source.ocr, "text": evidence[:800 if source.page else 2000]}))
         remaining = 4800
         for _, snippet in sorted(snippets, key=lambda pair: pair[0]):
             if remaining < 100:

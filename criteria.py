@@ -123,13 +123,31 @@ AGE = re.compile(
     r"|born (?:on or )?after [a-z]+ \d{1,2}(?:st|nd|rd|th)?,? \d{4}(?:,? except [\w ]{1,65})?", re.I,
 )
 SCORE = r"\d{1,3}(?:[.,]\d{1,2})?(?:\s*(?:/|out of)\s*\d+(?:[.,]\d+)?|\s*[%٪])?(?!\d)"
+LETTER_GRADE = (
+    r'(?:\boverall average(?: grade)?|\b(?:minimum |average |overall )?grade)\s+'
+    r'(?:(?:of|at least|no less than|an overall average) )*'
+    r'["“‘\x27]?(?-i:[A-F][+−-]?)["”’\x27]?'
+    r'(?:,? or (?:an? )?equivalent(?: grade)?\b|(?=\s+(?:is )?required\b|[.,;:]|$))'
+)
 GRADE = re.compile(
     r"(?:(?:minimum |min\. )?(?:c?GPA|average grade|minimum grade|المعدل|معدل|media ponderata|средний балл)"
     r"(?:[: ]+(?:of|at least|no less than|minimum|must be|لا يقل عن|تراكمي|не менее|≥)){0,4}[: ]+"
-    r"|(?:at least|minimum of) (?=\d{1,3}(?:[.,]\d{1,2})? GPA))" + SCORE + r"(?: GPA)?", re.I,
+    r"|(?:at least|minimum of) (?=\d{1,3}(?:[.,]\d{1,2})? GPA))" + SCORE + r"(?: GPA)?"
+    r"|" + LETTER_GRADE, re.I,
+)
+SECTION_SCORE = (
+    r"(?:,? (?:and )?(?:with )?(?:no (?:section|band|component) (?:score )?below \d+(?:[.,]\d+)?"
+    r"|(?:a minimum of|at least) \d+(?:[.,]\d+)? (?:in|on) (?:each|the) "
+    r"(?:written part|writing|reading|speaking|listening|section|component|band)))"
+)
+LANG_VALIDITY = re.compile(
+    r"(?:test results?|(?:language )?test scores?|english proficiency test results?)"
+    r" (?:must (?:not|never) be|not) older than (?:\d+|one|two|three) years?\b", re.I,
 )
 LANG = re.compile(
-    r"(?:IELTS|TOEFL)(?: (?:iBT|Academic|overall|score|of|at least|minimum)){0,5}[: ]+\d{1,3}(?:[.,]\d)?"
+    r"\b(?:IELTS|TOEFL)\)?(?:[: ]+(?:iBT|Academic|an|overall|band|IELTS|score|of|at least|minimum)){0,8}"
+    r"[: ]+\d{1,3}(?:[.,]\d+)?"
+    r"(?: (?:on|in) the internet-based test(?: \(iBT\))?)?" + SECTION_SCORE + r"{0,3}"
     r"|(?:English|Italian|Russian|الإنجليزية|الإنكليزية|итальянский|английский|italiano|inglese)"
     r"(?:[ -](?:language|proficiency|skills|level|at least|at|of|minimum|livello|уровень|بمستوى)){0,5}[: (–-]+[ABC][12]\b"
     r"|\b[ABC][12](?:[ -]level)? (?:of |in )?(?:English|Italian|Russian)\b", re.I,
@@ -194,6 +212,9 @@ def levels(text: str, excluded: set[str] | None = None) -> list[str]:
 def hits(pattern, text):
     for match in pattern.finditer(text):
         prefix, suffix = context(text, *match.span())
+        # A minimum for each section is part of the preceding test's score.
+        if pattern is LANG:
+            prefix = re.sub(SECTION_SCORE, "", prefix, flags=re.I)
         if IGNORE.search(prefix) or re.match(
                 r"\s*(?:is |are )?(?:not (?:required|accepted|necessary)|optional|recommended|waived|غير مطلوب|اختياري)", suffix, re.I):
             continue
@@ -240,6 +261,7 @@ LANGUAGE_TERMS = (
     (r"olympiad is held in Russian, English, French and Spanish", "المسابقة بالروسية أو الإنجليزية أو الفرنسية أو الإسبانية"),
     (r"livello minimo ([ABC][12]) della/e lingua/e", "على الأقل بلغة تقبلها الجهة المستضيفة"),
 )
+GENERAL_LANGUAGE = {value for _, value in LANGUAGE_TERMS[:2]}
 HINT_TERMS = {
     "اللغة": r"proficiency|(?:language|lingua|langue) (?:level|requirement)|[ABC][12]\b|IELTS|TOEFL|إتقان|إثبات اللغة",
     "العمر": r"\bage\b|years old|born|возраст|età|éves|العمر|مواليد",
@@ -261,13 +283,15 @@ def valid_hint(label, quote, page):
     if label == "المرحلة":
         # A clipped quote such as "PhD-Students" must pass the full sentence check.
         return bool(levels(clause)) and not PRIOR_DEGREE.search(left)
-    if label in {"العمر", "المعدل"}:
+    if label == "المعدل":
+        return bool(re.search(r"\d", quote) or re.search(LETTER_GRADE, quote, re.I))
+    if label == "العمر":
         return bool(re.search(r"\d", quote))
     return True
 
 
-def criteria_lines(sources: list["Source"], hints=None) -> list[str]:
-    """Return compact, linked Telegram lines. An absent requirement stays unconfirmed."""
+def find_criteria(sources: list["Source"], hints=None) -> dict:
+    """Extract requirements together with the page that supports them."""
     found = {}
     excluded = set()
     scope = None
@@ -285,22 +309,17 @@ def criteria_lines(sources: list["Source"], hints=None) -> list[str]:
             scope = ("بكالوريوس، ماجستير، ماجستير متكامل، برامج دون درجة علمية وتدريب تخصصي", source)
         elif stages and ("المرحلة" not in found or len(stages) > len(found["المرحلة"][0].split("، "))):
             found["المرحلة"] = ("، ".join(stages), source)
+        if "المعدل" not in found and (grade := next(hits(GRADE, text), None)):
+            found["المعدل"] = (grade[0], source)
+        if needs_language_details(found):
+            value = language_scores(text)
+            if value:
+                found["اللغة"] = (value, source)
         if "اللغة" not in found:
             for pattern, value in LANGUAGE_TERMS:
                 if match := re.search(pattern, text, re.I):
                     found["اللغة"] = ((match[1] + " " if match.groups() else "") + value, source)
                     break
-        for label, pattern in (("المعدل", GRADE), ("اللغة", LANG)):
-            if label in found:
-                continue
-            matches = hits(pattern, text)
-            first = next(matches, None)
-            if first:
-                value = first[0]
-                if pattern is LANG and (other := next(matches, None)):
-                    if text[first.end():other.start()].strip().lower() in {"or", "أو", "или", "o", "/"}:
-                        value += " أو " + other[0]
-                found[label] = (value, source)
 
     # The scope of this call takes precedence over a general programme list.
     if scope:
@@ -320,6 +339,39 @@ def criteria_lines(sources: list["Source"], hints=None) -> list[str]:
             if page in sources and not getattr(page, "ocr", False) and valid_hint(label, quote, page):
                 found[label] = (quote, page)
 
+    return found
+
+
+def language_scores(text: str) -> str:
+    matches = hits(LANG, text)
+    first = next(matches, None)
+    if not first:
+        return ""
+    value = re.sub(r"^(IELTS|TOEFL)\)", r"\1", first[0], flags=re.I)
+    if other := next(matches, None):
+        between = text[first.end():other.start()].strip().casefold()
+        tests = {first[0][:5].lower(), other[0][:5].lower()}
+        # Same list or table. A new heading or a separate track breaks the pair.
+        explicit_alternative = between in {"or", "أو", "или", "o", "/"}
+        if explicit_alternative or (
+            tests == {"ielts", "toefl"} and re.fullmatch(
+                r"[.,]?\s*(?:international english language testing system \(|"
+                r"test of english as a foreign language \()?", between
+            )
+        ):
+            value += (" أو " if explicit_alternative else "، ") + re.sub(
+                r"^(IELTS|TOEFL)\)", r"\1", other[0], flags=re.I)
+    if validity := LANG_VALIDITY.search(text):
+        value += " · " + validity[0]
+    return value
+
+
+def needs_language_details(found: dict) -> bool:
+    value, _ = found.get("اللغة", ("", None))
+    return not value or value in GENERAL_LANGUAGE
+
+
+def format_criteria(found: dict) -> list[str]:
     lines, missing = [], []
     for label in ("المرحلة", "العمر", "المعدل", "اللغة"):
         if label not in found:
@@ -332,3 +384,7 @@ def criteria_lines(sources: list["Source"], hints=None) -> list[str]:
     if missing:
         lines.append("لم يتسنّ تأكيد " + "، ".join(missing) + " من المصدر.")
     return lines
+
+
+def criteria_lines(sources: list["Source"], hints=None) -> list[str]:
+    return format_criteria(find_criteria(sources, hints))
